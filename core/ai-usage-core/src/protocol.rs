@@ -5,8 +5,8 @@ use serde_json::{Value, to_value};
 use crate::{
     models::{UsageAlertDirection, UsageAlertState, UsageMetric},
     providers::{
-        poll_copilot_token, preheat_codex, refresh_all, refresh_claude, refresh_claude_session,
-        request_copilot_device_code, sign_in_claude, CopilotHost,
+        CopilotHost, poll_copilot_token, preheat_codex, refresh_all, refresh_claude,
+        refresh_claude_session, request_copilot_device_code, sign_in_claude,
     },
     schedule::{EvaluationResult, evaluate},
 };
@@ -155,13 +155,17 @@ pub async fn handle(request: CoreRequest) -> CoreResponse {
             )
             .await,
         ),
-        CoreCommand::RequestCopilotDeviceCode { copilot_host } => match CopilotHost::parse(&copilot_host) {
-            Ok(host) => match request_copilot_device_code(&host).await {
-                Ok(response) => CoreResponse::success(response),
-                Err(error) => CoreResponse::failure("githubDeviceFlowFailed", error.to_string()),
-            },
-            Err(error) => CoreResponse::failure("invalidCopilotHost", error.to_string()),
-        },
+        CoreCommand::RequestCopilotDeviceCode { copilot_host } => {
+            match CopilotHost::parse(&copilot_host) {
+                Ok(host) => match request_copilot_device_code(&host).await {
+                    Ok(response) => CoreResponse::success(response),
+                    Err(error) => {
+                        CoreResponse::failure("githubDeviceFlowFailed", error.to_string())
+                    }
+                },
+                Err(error) => CoreResponse::failure("invalidCopilotHost", error.to_string()),
+            }
+        }
         CoreCommand::SignInClaude { callback_message } => {
             match sign_in_claude(callback_message.as_deref()).await {
                 Ok(credentials) => CoreResponse::success(credentials),
@@ -275,11 +279,15 @@ mod tests {
             "command": "refresh",
             "copilotHost": "api.my-company.ghe.com",
             "copilotToken": "opaque-token"
-        })).unwrap();
+        }))
+        .unwrap();
 
         let response = handle(request).await;
         assert!(!response.ok);
-        assert_eq!(response.error.as_ref().map(|error| error.code.as_str()), Some("invalidCopilotHost"));
+        assert_eq!(
+            response.error.as_ref().map(|error| error.code.as_str()),
+            Some("invalidCopilotHost")
+        );
     }
 
     #[tokio::test]

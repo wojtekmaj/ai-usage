@@ -104,14 +104,18 @@ impl fmt::Display for CopilotHost {
 }
 
 fn has_unsafe_url_delimiter(input: &str) -> bool {
-    input.chars().any(|character| matches!(character, '?' | '#' | '@'))
+    input
+        .chars()
+        .any(|character| matches!(character, '?' | '#' | '@'))
 }
 
 fn valid_dns_label(label: &str) -> bool {
     !label.is_empty()
         && label.len() <= 63
         && label.is_ascii()
-        && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        && label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         && label.as_bytes()[0].is_ascii_alphanumeric()
         && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
 }
@@ -155,7 +159,11 @@ pub enum CopilotPollResult {
     Expired,
 }
 
-pub async fn refresh(host: &CopilotHost, token: Option<&str>, now: DateTime<Utc>) -> ProviderSnapshot {
+pub async fn refresh(
+    host: &CopilotHost,
+    token: Option<&str>,
+    now: DateTime<Utc>,
+) -> ProviderSnapshot {
     let mut base_metric = UsageMetric::unavailable(UsageMetricKind::CopilotMonthly, now);
     base_metric.reset_at_utc = Some(next_copilot_reset(now));
     let base_metrics = vec![base_metric];
@@ -193,7 +201,9 @@ pub async fn refresh(host: &CopilotHost, token: Option<&str>, now: DateTime<Utc>
     }
 }
 
-pub async fn request_copilot_device_code(host: &CopilotHost) -> Result<CopilotDeviceCode, ProviderError> {
+pub async fn request_copilot_device_code(
+    host: &CopilotHost,
+) -> Result<CopilotDeviceCode, ProviderError> {
     let response = http_client()?
         .post(host.web_url("/login/device/code"))
         .header("Accept", "application/json")
@@ -258,7 +268,10 @@ pub async fn poll_copilot_token(
     parse_poll_payload(payload, default_interval)
 }
 
-fn parse_poll_payload(payload: Value, default_interval: u64) -> Result<CopilotPollResult, ProviderError> {
+fn parse_poll_payload(
+    payload: Value,
+    default_interval: u64,
+) -> Result<CopilotPollResult, ProviderError> {
     let default_interval = default_interval.clamp(1, MAX_POLL_INTERVAL_SECONDS);
     if let Some(error) = payload.get("error").and_then(Value::as_str) {
         return match error {
@@ -266,7 +279,9 @@ fn parse_poll_payload(payload: Value, default_interval: u64) -> Result<CopilotPo
                 retry_after_seconds: default_interval,
             }),
             "slow_down" => Ok(CopilotPollResult::Pending {
-                retry_after_seconds: default_interval.saturating_add(5).min(MAX_POLL_INTERVAL_SECONDS),
+                retry_after_seconds: default_interval
+                    .saturating_add(5)
+                    .min(MAX_POLL_INTERVAL_SECONDS),
             }),
             "expired_token" => Ok(CopilotPollResult::Expired),
             _ => Err(ProviderError::InvalidAuth(
@@ -294,7 +309,11 @@ fn parse_poll_payload(payload: Value, default_interval: u64) -> Result<CopilotPo
     })
 }
 
-async fn fetch_usage(host: &CopilotHost, token: &str, now: DateTime<Utc>) -> Result<UsageMetric, ProviderError> {
+async fn fetch_usage(
+    host: &CopilotHost,
+    token: &str,
+    now: DateTime<Utc>,
+) -> Result<UsageMetric, ProviderError> {
     let response = http_client()?
         .get(host.api_url("/copilot_internal/user"))
         .header("Authorization", format!("token {token}"))
@@ -319,10 +338,15 @@ async fn fetch_usage(host: &CopilotHost, token: &str, now: DateTime<Utc>) -> Res
         )));
     }
     let payload: Value = response.json().await.map_err(|_| {
-        ProviderError::InvalidResponse("GitHub Copilot usage API returned an unexpected response.".to_owned())
+        ProviderError::InvalidResponse(
+            "GitHub Copilot usage API returned an unexpected response.".to_owned(),
+        )
     })?;
-    parse_copilot_usage(&payload, now)
-        .map_err(|_| ProviderError::InvalidResponse("GitHub Copilot usage API returned an unexpected response.".to_owned()))
+    parse_copilot_usage(&payload, now).map_err(|_| {
+        ProviderError::InvalidResponse(
+            "GitHub Copilot usage API returned an unexpected response.".to_owned(),
+        )
+    })
 }
 
 fn network_error(error: reqwest::Error) -> ProviderError {
@@ -372,12 +396,24 @@ mod tests {
     #[test]
     fn constructs_only_host_bound_urls() {
         let public = CopilotHost::parse("github.com").unwrap();
-        assert_eq!(public.web_url("/login/device/code"), "https://github.com/login/device/code");
-        assert_eq!(public.api_url("/copilot_internal/user"), "https://api.github.com/copilot_internal/user");
+        assert_eq!(
+            public.web_url("/login/device/code"),
+            "https://github.com/login/device/code"
+        );
+        assert_eq!(
+            public.api_url("/copilot_internal/user"),
+            "https://api.github.com/copilot_internal/user"
+        );
 
         let enterprise = CopilotHost::parse("my-company.ghe.com").unwrap();
-        assert_eq!(enterprise.web_url("/login/device/code"), "https://my-company.ghe.com/login/device/code");
-        assert_eq!(enterprise.api_url("/copilot_internal/user"), "https://api.my-company.ghe.com/copilot_internal/user");
+        assert_eq!(
+            enterprise.web_url("/login/device/code"),
+            "https://my-company.ghe.com/login/device/code"
+        );
+        assert_eq!(
+            enterprise.api_url("/copilot_internal/user"),
+            "https://api.my-company.ghe.com/copilot_internal/user"
+        );
     }
 
     #[test]
@@ -411,11 +447,16 @@ mod tests {
                 interval: u64::MAX,
             },
             &host,
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(code.expires_in, MAX_DEVICE_CODE_TTL_SECONDS);
         assert_eq!(code.interval, MAX_POLL_INTERVAL_SECONDS);
 
-        let code = CopilotDeviceCode { expires_in: 0, interval: 0, ..code };
+        let code = CopilotDeviceCode {
+            expires_in: 0,
+            interval: 0,
+            ..code
+        };
         assert!(normalize_device_code(code, &host).is_err());
     }
 
@@ -423,7 +464,9 @@ mod tests {
     fn maps_expected_oauth_poll_states() {
         assert!(matches!(
             parse_poll_payload(serde_json::json!({"error": "authorization_pending"}), 4).unwrap(),
-            CopilotPollResult::Pending { retry_after_seconds: 4 }
+            CopilotPollResult::Pending {
+                retry_after_seconds: 4
+            }
         ));
         assert!(matches!(
             parse_poll_payload(serde_json::json!({"access_token": "token"}), 4).unwrap(),
@@ -431,7 +474,9 @@ mod tests {
         ));
         assert!(matches!(
             parse_poll_payload(serde_json::json!({"error": "slow_down"}), u64::MAX).unwrap(),
-            CopilotPollResult::Pending { retry_after_seconds: MAX_POLL_INTERVAL_SECONDS }
+            CopilotPollResult::Pending {
+                retry_after_seconds: MAX_POLL_INTERVAL_SECONDS
+            }
         ));
     }
 
@@ -453,7 +498,11 @@ mod tests {
 
     #[tokio::test]
     async fn oauth_and_usage_client_does_not_follow_redirects() {
-        use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpListener, time::timeout};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+            time::timeout,
+        };
 
         let redirect_target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let redirect_target_address = redirect_target.local_addr().unwrap();
@@ -468,13 +517,18 @@ mod tests {
             ).as_bytes()).await.unwrap();
         });
 
-        let response = http_client().unwrap()
+        let response = http_client()
+            .unwrap()
             .get(format!("http://{first_address}/start"))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::FOUND);
         server.await.unwrap();
-        assert!(timeout(Duration::from_millis(100), redirect_target.accept()).await.is_err());
+        assert!(
+            timeout(Duration::from_millis(100), redirect_target.accept())
+                .await
+                .is_err()
+        );
     }
 }
