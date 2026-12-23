@@ -6,6 +6,7 @@ namespace AiUsage.Windows.Domain;
 internal sealed record RefreshRequest(
     int ProtocolVersion,
     string Command,
+    string CopilotHost,
     string? CopilotToken,
     string? ClaudeCredentialsJson,
     DateTimeOffset Now);
@@ -20,13 +21,14 @@ internal sealed record ClaudeSessionResult(string CredentialsJson, ProviderSnaps
 
 internal sealed record ClaudeSignInRequest(int ProtocolVersion, string Command, string CallbackMessage);
 
-internal sealed record DeviceCodeRequest(int ProtocolVersion, string Command);
+internal sealed record DeviceCodeRequest(int ProtocolVersion, string Command, string CopilotHost);
 
 internal sealed record PreheatCodexRequest(int ProtocolVersion, string Command);
 
 internal sealed record PollTokenRequest(
     int ProtocolVersion,
     string Command,
+    string CopilotHost,
     string DeviceCode,
     ulong DefaultInterval);
 

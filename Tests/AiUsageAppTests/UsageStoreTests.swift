@@ -22,6 +22,34 @@ struct UsageStoreTests {
     }
 
     @Test
+    func clearCopilotAlertStatesKeepsOtherProviders() {
+        let defaultsSuiteName = "UsageStoreTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: defaultsSuiteName)!
+        defer { defaults.removePersistentDomain(forName: defaultsSuiteName) }
+        let date = Date(timeIntervalSince1970: 1_776_056_400)
+        let store = UsageStore(defaults: defaults)
+        let state = UsageAlertState(
+            direction: .ahead,
+            metricKind: .copilotMonthly,
+            lastTriggeredAtUTC: date,
+            lastExtremeDelta: -0.2,
+            isArmed: false
+        )
+        let codexState = UsageAlertState(
+            direction: .ahead,
+            metricKind: .codexWeekly,
+            lastTriggeredAtUTC: date,
+            lastExtremeDelta: -0.2,
+            isArmed: false
+        )
+        store.saveAlertStates(["copilotMonthly-ahead": state, "codexWeekly-ahead": codexState])
+
+        store.clearCopilotAlertStates()
+
+        #expect(Set(store.loadAlertStates().keys) == Set(["codexWeekly-ahead"]))
+    }
+
+    @Test
     func saveResetMarkersPreservesAllProviderMarkersTogether() {
         let defaultsSuiteName = "UsageStoreTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: defaultsSuiteName)!

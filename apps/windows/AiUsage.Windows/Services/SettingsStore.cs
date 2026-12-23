@@ -16,6 +16,15 @@ internal sealed class SettingsStore
 
     public TimeSpan StalenessThreshold => TimeSpan.FromMinutes(Math.Max(Preferences.RefreshIntervalMinutes * 2, 15));
 
+    public string CopilotHost => Preferences.CopilotHost;
+
+    public void SetCopilotHost(string host)
+    {
+        Preferences.CopilotHost = host;
+        Save();
+        Changed?.Invoke(this, EventArgs.Empty);
+    }
+
     public void Update(Action<DisplayPreferences> update)
     {
         update(Preferences);
@@ -60,6 +69,11 @@ internal sealed class SettingsStore
 
     private static void Normalize(DisplayPreferences preferences)
     {
+        if (!CopilotHostAddress.TryParse(preferences.CopilotHost, out var host, out _))
+        {
+            host = "github.com";
+        }
+        preferences.CopilotHost = host;
         preferences.RefreshIntervalMinutes = preferences.RefreshIntervalMinutes is 1 or 5 or 10 or 15
             ? preferences.RefreshIntervalMinutes
             : 5;

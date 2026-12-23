@@ -9,8 +9,15 @@ final class SettingsStore: ObservableObject {
         }
     }
 
+    @Published var copilotHost: CopilotHost {
+        didSet {
+            defaults.set(copilotHost.host, forKey: copilotHostKey)
+        }
+    }
+
     private let defaults: UserDefaults
     private let key = "displayPreferences"
+    private let copilotHostKey = "copilotHost"
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -21,6 +28,7 @@ final class SettingsStore: ObservableObject {
         } else {
             self.preferences = .default
         }
+        self.copilotHost = defaults.string(forKey: copilotHostKey).flatMap { CopilotHost(input: $0) } ?? .github
     }
 
     var localizer: Localizer {

@@ -33,6 +33,8 @@ final class AppEnvironment: ObservableObject {
     @Published var lastRefreshError: String?
     @Published private(set) var claudeReconnectPhase: ClaudeReconnectPhase?
     @Published private(set) var claudeSignInError: L10nKey?
+    @Published private(set) var copilotSignInPhase: CopilotSignInPhase = .idle
+    @Published private(set) var copilotSignInStatusMessage: String?
 
     var isReconnectingClaude: Bool { claudeReconnectPhase != nil }
 
@@ -49,7 +51,9 @@ final class AppEnvironment: ObservableObject {
 
     private let sharedCore = SharedCoreClient()
     private let claudeRecoveryClient: ClaudeRecoveryClient
-    private let copilotTokenAccount = "copilot.github-oauth-token"
+    private var copilotRefreshGeneration = 0
+    private var copilotSignInGeneration = 0
+    private var copilotSignInTask: Task<Void, Error>?
     private var statusItemController: StatusItemController?
     private var settingsWindowController: SettingsWindowController?
     private var refreshLoopTask: Task<Void, Never>?
@@ -156,8 +160,16 @@ final class AppEnvironment: ObservableObject {
         }
 
         isRefreshing = true
-        defer { isRefreshing = false }
+        var retryAfterStaleRefresh = false
+        defer {
+            isRefreshing = false
+            if retryAfterStaleRefresh {
+                Task { await self.refreshNow() }
+            }
+        }
 
+        let copilotHost = settings.copilotHost
+        let copilotGeneration = copilotRefreshGeneration
         let now = Date()
         logStore.append(category: "refresh", message: "Refresh started for \(ProviderID.allCases.count) providers.")
         let previousSnapshots = snapshots
@@ -191,10 +203,15 @@ final class AppEnvironment: ObservableObject {
 
         do {
             let refreshedSnapshots = try await sharedCore.refresh(
-                copilotToken: copilotAccessToken(),
+                copilotHost: copilotHost.host,
+                copilotToken: copilotAccessToken(for: copilotHost),
                 claudeCredentialsJSON: credentialsJSON,
                 now: now
             )
+            guard copilotGeneration == copilotRefreshGeneration else {
+                retryAfterStaleRefresh = true
+                return
+            }
             updatedSnapshots = Dictionary(
                 uniqueKeysWithValues: refreshedSnapshots.map { ($0.provider, $0) }
             )
@@ -207,6 +224,10 @@ final class AppEnvironment: ObservableObject {
             }
             logStore.append(category: "shared-core", message: "Refreshed all providers through one shared-core request.")
         } catch {
+            guard copilotGeneration == copilotRefreshGeneration else {
+                retryAfterStaleRefresh = true
+                return
+            }
             logStore.append(
                 level: .error,
                 category: "shared-core",
@@ -255,6 +276,10 @@ final class AppEnvironment: ObservableObject {
             }
         }
 
+        guard copilotGeneration == copilotRefreshGeneration else {
+            retryAfterStaleRefresh = true
+            return
+        }
         snapshots = updatedSnapshots
         lastRefreshAtUTC = now
         lastRefreshError = errors.isEmpty ? nil : errors.joined(separator: "\n")
@@ -265,7 +290,16 @@ final class AppEnvironment: ObservableObject {
         }
 
         usageStore.saveSnapshots(updatedSnapshots)
-        await notificationService.processRefresh(previousSnapshots: previousSnapshots, newSnapshots: updatedSnapshots, preferences: settings.preferences, now: now)
+        await notificationService.processRefresh(
+            previousSnapshots: previousSnapshots,
+            newSnapshots: updatedSnapshots,
+            preferences: settings.preferences,
+            now: now,
+            isCurrent: { copilotGeneration == copilotRefreshGeneration }
+        )
+        if copilotGeneration != copilotRefreshGeneration {
+            retryAfterStaleRefresh = true
+        }
     }
 
     func snapshot(for provider: ProviderID) -> ProviderSnapshot? {
@@ -279,7 +313,7 @@ final class AppEnvironment: ObservableObject {
         case .claude:
             return snapshots[.claude]?.authState ?? .signedOut
         case .copilot:
-            return (copilotAccessToken()?.isEmpty == false) ? .configured : .signedOut
+            return (copilotAccessToken(for: settings.copilotHost)?.isEmpty == false) ? .configured : .signedOut
         }
     }
 
@@ -361,47 +395,176 @@ final class AppEnvironment: ObservableObject {
         claudeSignInTask?.cancel()
     }
 
-    func saveCopilotToken(_ token: String) throws {
-        try keychain.save(
-            string: token.trimmingCharacters(in: .whitespacesAndNewlines),
-            account: copilotTokenAccount
-        )
-        logStore.append(category: "copilot", message: "Copilot token saved to Keychain.")
-        bootstrapMissingSnapshot(for: .copilot)
-    }
+    func signInToCopilot(host: CopilotHost) async {
+        guard copilotSignInPhase == .idle else { return }
+        let previousHost = settings.copilotHost
+        let didSwitchHost = previousHost != host
+        selectCopilotHost(host)
+        copilotSignInTask?.cancel()
+        copilotSignInGeneration += 1
+        copilotSignInStatusMessage = nil
+        let signInGeneration = copilotSignInGeneration
+        copilotSignInPhase = .authenticating
 
-    func signInToCopilot(onVerificationCode: @escaping @MainActor (String) -> Void) async throws {
-        let deviceCode = try await sharedCore.requestCopilotDeviceCode()
-        guard let verificationURL = URL(string: deviceCode.verificationUri) else {
-            throw CopilotSignInError.invalidVerificationURL
-        }
-
-        NSWorkspace.shared.open(verificationURL)
-        logStore.append(category: "copilot", message: "Opened GitHub device flow verification page.")
-        onVerificationCode(deviceCode.userCode)
-
-        let expiresAt = Date().addingTimeInterval(TimeInterval(deviceCode.expiresIn))
-        var delay = deviceCode.interval
-        while Date() < expiresAt {
-            try await Task.sleep(for: .seconds(delay))
-            let result = try await sharedCore.pollCopilotToken(
-                deviceCode: deviceCode.deviceCode,
-                defaultInterval: delay
-            )
-            switch result.status {
-            case "complete":
-                guard let token = result.accessToken else {
-                    throw CopilotSignInError.missingAccessToken
-                }
-                try saveCopilotToken(token)
+        let signIn = Task { @MainActor [weak self] in
+            guard let self else { throw CancellationError() }
+            try Task.checkCancellation()
+            if didSwitchHost, self.copilotAccessToken(for: host) != nil {
                 return
-            case "expired":
-                throw CopilotSignInError.expired
-            default:
-                delay = result.retryAfterSeconds ?? delay
+            }
+            let deviceCode = try await self.sharedCore.requestCopilotDeviceCode(copilotHost: host.host)
+            try Task.checkCancellation()
+            guard CopilotSignInCompletionGuard.ownsAttempt(
+                expectedGeneration: signInGeneration,
+                currentGeneration: self.copilotSignInGeneration
+            ), self.settings.copilotHost == host else {
+                throw CancellationError()
+            }
+            guard deviceCode.verificationUri == host.verificationURL.absoluteString else {
+                throw CopilotSignInError.invalidVerificationURL
+            }
+
+            NSWorkspace.shared.open(host.verificationURL)
+            self.logStore.append(category: "copilot", message: "Opened GitHub device flow verification page.")
+            self.copilotSignInStatusMessage = self.localizer.formatted(
+                .copilotDeviceFlowWaiting,
+                deviceCode.userCode
+            )
+
+            guard deviceCode.expiresIn > 0 else { throw CopilotSignInError.expired }
+            let expiresAt = Date().addingTimeInterval(TimeInterval(min(deviceCode.expiresIn, 3_600)))
+            var delay = min(max(deviceCode.interval, 1), 60)
+            while Date() < expiresAt {
+                try Task.checkCancellation()
+                try await Task.sleep(for: .seconds(delay))
+                let result = try await self.sharedCore.pollCopilotToken(
+                    host: host.host,
+                    deviceCode: deviceCode.deviceCode,
+                    defaultInterval: delay
+                )
+                try Task.checkCancellation()
+                guard CopilotSignInCompletionGuard.ownsAttempt(
+                    expectedGeneration: signInGeneration,
+                    currentGeneration: self.copilotSignInGeneration
+                ), self.settings.copilotHost == host else {
+                    throw CancellationError()
+                }
+                switch result.status {
+                case "complete":
+                    guard let token = result.accessToken else {
+                        throw CopilotSignInError.missingAccessToken
+                    }
+                    try self.saveCopilotToken(token, for: host)
+                    return
+                case "expired":
+                    throw CopilotSignInError.expired
+                default:
+                    delay = min(max(result.retryAfterSeconds ?? delay, 1), 60)
+                }
+            }
+            throw CopilotSignInError.expired
+        }
+        copilotSignInTask = signIn
+        defer {
+            if CopilotSignInCompletionGuard.ownsAttempt(
+                expectedGeneration: signInGeneration,
+                currentGeneration: copilotSignInGeneration
+            ) {
+                copilotSignInTask = nil
+                copilotSignInPhase = .idle
             }
         }
-        throw CopilotSignInError.expired
+
+        do {
+            try await signIn.value
+            try requireCurrentCopilotSignIn(generation: signInGeneration, host: host)
+            copilotSignInPhase = .refreshing
+            copilotSignInTask = nil
+            copilotSignInStatusMessage = nil
+            objectWillChange.send()
+
+            while isRefreshing {
+                try await Task.sleep(for: .milliseconds(100))
+                try requireCurrentCopilotSignIn(generation: signInGeneration, host: host)
+            }
+            await refreshNow()
+            try requireCurrentCopilotSignIn(generation: signInGeneration, host: host)
+
+            if let snapshot = snapshots[.copilot], snapshot.fetchState == .failed {
+                copilotSignInStatusMessage = snapshot.errorDescription
+            } else {
+                copilotSignInStatusMessage = localizer.text(.copilotDeviceFlowConnected)
+            }
+        } catch {
+            let wasCurrent = CopilotSignInCompletionGuard.ownsAttempt(
+                expectedGeneration: signInGeneration,
+                currentGeneration: copilotSignInGeneration
+            )
+            let shouldRestorePreviousHost = didSwitchHost
+                && wasCurrent
+                && settings.copilotHost == host
+            let errorMessage = error.localizedDescription
+
+            if shouldRestorePreviousHost {
+                copilotSignInTask = nil
+                selectCopilotHost(previousHost)
+                Task { await self.refreshNow() }
+            }
+
+            if error is CancellationError {
+                if wasCurrent || shouldRestorePreviousHost {
+                    copilotSignInStatusMessage = nil
+                }
+            } else if wasCurrent || shouldRestorePreviousHost {
+                copilotSignInStatusMessage = errorMessage
+            }
+        }
+    }
+
+    private func requireCurrentCopilotSignIn(generation: Int, host: CopilotHost) throws {
+        guard CopilotSignInCompletionGuard.isCurrent(
+            expectedGeneration: generation,
+            currentGeneration: copilotSignInGeneration,
+            expectedHost: host,
+            selectedHost: settings.copilotHost,
+            hasActiveToken: copilotAccessToken(for: host)?.isEmpty == false
+        ) else {
+            throw CancellationError()
+        }
+    }
+
+    func cancelCopilotSignIn() {
+        guard copilotSignInPhase.canCancel else { return }
+        copilotSignInTask?.cancel()
+    }
+
+    private func saveCopilotToken(_ token: String, for host: CopilotHost) throws {
+        try keychain.save(
+            string: token.trimmingCharacters(in: .whitespacesAndNewlines),
+            account: host.tokenAccount
+        )
+        copilotRefreshGeneration += 1
+        snapshots[.copilot] = emptyCopilotSnapshot()
+        lastRefreshError = nil
+        usageStore.clearCopilotAlertStates()
+        usageStore.saveSnapshots(snapshots)
+        logStore.append(category: "copilot", message: "Copilot token saved to Keychain for \(host.host).")
+    }
+
+    private func selectCopilotHost(_ host: CopilotHost) {
+        guard settings.copilotHost != host else { return }
+        copilotRefreshGeneration += 1
+        copilotSignInGeneration += 1
+        copilotSignInTask?.cancel()
+        copilotSignInPhase = .idle
+        copilotSignInStatusMessage = nil
+        snapshots[.copilot] = emptyCopilotSnapshot()
+        lastRefreshError = nil
+        usageStore.clearCopilotAlertStates()
+        usageStore.saveSnapshots(snapshots)
+        settings.copilotHost = host
+        objectWillChange.send()
+        logStore.append(category: "copilot", message: "Active Copilot host changed to \(host.host); previous host data was invalidated.")
     }
 
     func clearAuth(for provider: ProviderID) throws {
@@ -411,8 +574,15 @@ final class AppEnvironment: ObservableObject {
         case .claude:
             logStore.append(category: "claude", message: "Claude auth is managed by the local Claude Code login.")
         case .copilot:
-            try keychain.delete(account: copilotTokenAccount)
-            logStore.append(category: "copilot", message: "Copilot credentials removed from Keychain.")
+            copilotRefreshGeneration += 1
+            copilotSignInGeneration += 1
+            copilotSignInTask?.cancel()
+            copilotSignInPhase = .idle
+            copilotSignInStatusMessage = nil
+            try keychain.delete(account: settings.copilotHost.tokenAccount)
+            snapshots[.copilot] = emptyCopilotSnapshot()
+            usageStore.clearCopilotAlertStates()
+            logStore.append(category: "copilot", message: "Active Copilot credentials removed from Keychain.")
         }
 
         bootstrapMissingSnapshot(for: provider)
@@ -429,6 +599,14 @@ final class AppEnvironment: ObservableObject {
 
     private func observeSettings() {
         settings.$preferences
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+
+        settings.$copilotHost
             .dropFirst()
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
@@ -472,8 +650,21 @@ final class AppEnvironment: ObservableObject {
         }
     }
 
-    private func copilotAccessToken() -> String? {
-        (try? keychain.loadString(account: copilotTokenAccount)) ?? nil
+    private func copilotAccessToken(for host: CopilotHost) -> String? {
+        (try? keychain.loadString(account: host.tokenAccount)) ?? nil
+    }
+
+    private func emptyCopilotSnapshot() -> ProviderSnapshot {
+        let now = Date()
+        return ProviderSnapshot(
+            provider: .copilot,
+            authState: .signedOut,
+            fetchState: .missingAuth,
+            fetchedAtUTC: nil,
+            metrics: [UsageMetric(kind: .copilotMonthly, remainingFraction: nil, remainingValue: nil, totalValue: nil, unit: .credits, resetAtUTC: nil, lastUpdatedAtUTC: now, detailText: nil)],
+            errorDescription: nil,
+            sourceDescription: nil
+        )
     }
 
     private func failedCoreSnapshot(

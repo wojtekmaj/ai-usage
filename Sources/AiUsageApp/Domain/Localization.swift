@@ -106,6 +106,14 @@ enum L10nKey: String, CaseIterable {
     case saveSession
     case copilotPlanHelp
     case copilotConnectedHelp
+    case copilotActiveHostFormat
+    case copilotGheHostPlaceholder
+    case signInToGitHubEnterprise
+    case copilotHostInvalid
+    case copilotGheHostInvalid
+    case copilotEnterpriseNotice
+    case copilotRefreshingUsage
+    case cancelCopilotSignIn
     case notificationsAheadDescription
     case notificationsBehindDescription
     case notificationsCodexResetDescription

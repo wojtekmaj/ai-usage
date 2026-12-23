@@ -85,7 +85,9 @@ struct UsagePanelView: View {
                 provider: provider,
                 title: provider.displayName(localizer: environment.localizer),
                 subtitle: nil,
-                externalLinkURL: provider.usageSettingsURL
+                externalLinkURL: provider == .copilot
+                    ? environment.settings.copilotHost.copilotSettingsURL
+                    : provider.usageSettingsURL
             )
 
             providerIssue(provider: provider, snapshot: snapshot)

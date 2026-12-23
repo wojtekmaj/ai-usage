@@ -25,6 +25,7 @@ public sealed partial class MainWindow : Window
     private bool ignoreNextEnvironmentChange;
     private bool renderQueued;
     private AppLanguage? renderedLanguage;
+    private string copilotGheHostInput = string.Empty;
 
     internal MainWindow(AppEnvironment environment)
     {
@@ -316,14 +317,75 @@ public sealed partial class MainWindow : Window
 
         if (provider == ProviderId.Copilot)
         {
+            var host = environment.Settings.CopilotHost;
             var connected = environment.HasCopilotToken();
-            var button = new Button { Content = l.Text(connected ? "signOut" : "signInToGitHubCopilot") };
-            button.Click += async (_, _) =>
+            if (string.IsNullOrEmpty(copilotGheHostInput) && host != "github.com")
             {
-                if (connected) await environment.SignOutFromCopilotAsync();
-                else await environment.SignInToCopilotAsync();
+                copilotGheHostInput = host;
+            }
+            stack.Children.Add(new TextBlock
+            {
+                Text = l.Format("copilotActiveHostFormat", host),
+                Style = (Style)Application.Current.Resources["BodyStrongTextBlockStyle"],
+            });
+            stack.Children.Add(new TextBlock
+            {
+                Text = l.Text("copilotEnterpriseNotice"),
+                TextWrapping = TextWrapping.Wrap,
+                Style = (Style)Application.Current.Resources["CaptionTextBlockStyle"],
+                Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"],
+            });
+
+            var githubButton = new Button { Content = l.Text("signInToGitHubCopilot") };
+            githubButton.Click += async (_, _) => await environment.SignInToCopilotAsync("github.com");
+            buttons.Children.Add(githubButton);
+            if (connected)
+            {
+                var signOut = new Button { Content = l.Text("signOut") };
+                signOut.Click += async (_, _) => await environment.SignOutFromCopilotAsync();
+                buttons.Children.Add(signOut);
+            }
+            var enterpriseHost = new TextBox
+            {
+                Text = copilotGheHostInput,
+                PlaceholderText = l.Text("copilotGheHostPlaceholder"),
+                MinWidth = 300,
             };
-            buttons.Children.Add(button);
+            enterpriseHost.TextChanged += (_, _) => copilotGheHostInput = enterpriseHost.Text;
+            stack.Children.Add(enterpriseHost);
+            var enterpriseButton = new Button { Content = l.Text("signInToGitHubEnterprise") };
+            enterpriseButton.Click += async (_, _) => await environment.SignInToCopilotAsync(copilotGheHostInput, requireEnterprise: true);
+            buttons.Children.Add(enterpriseButton);
+            if (environment.IsSigningInCopilot)
+            {
+                githubButton.IsEnabled = false;
+                enterpriseButton.IsEnabled = false;
+                if (environment.CopilotPhase == CopilotSignInPhase.Authenticating)
+                {
+                    var cancelSignIn = new Button { Content = l.Text("cancelCopilotSignIn") };
+                    cancelSignIn.Click += (_, _) => environment.CancelCopilotSignIn();
+                    buttons.Children.Add(cancelSignIn);
+                }
+            }
+
+            if (environment.CopilotSignInError is { Length: > 0 } signInError)
+            {
+                stack.Children.Add(new InfoBar
+                {
+                    IsOpen = true,
+                    Severity = InfoBarSeverity.Error,
+                    Title = signInError is "copilotHostInvalid" or "copilotGheHostInvalid" ? l.Text(signInError) : signInError,
+                });
+            }
+            if (snapshot?.FetchState == ProviderFetchState.Failed && !string.IsNullOrWhiteSpace(snapshot.ErrorDescription))
+            {
+                stack.Children.Add(new InfoBar
+                {
+                    IsOpen = true,
+                    Severity = InfoBarSeverity.Error,
+                    Title = snapshot.ErrorDescription,
+                });
+            }
             if (environment.PendingCopilotDeviceCode is { } code)
             {
                 stack.Children.Add(new InfoBar
@@ -332,6 +394,15 @@ public sealed partial class MainWindow : Window
                     Severity = InfoBarSeverity.Informational,
                     Title = l.Format("copilotDeviceFlowWaiting", code.UserCode),
                     Message = code.VerificationUri,
+                });
+            }
+            else if (environment.CopilotPhase == CopilotSignInPhase.Refreshing)
+            {
+                stack.Children.Add(new InfoBar
+                {
+                    IsOpen = true,
+                    Severity = InfoBarSeverity.Informational,
+                    Title = l.Text("copilotRefreshingUsage"),
                 });
             }
         }

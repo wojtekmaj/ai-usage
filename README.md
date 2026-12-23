@@ -88,6 +88,14 @@ After the first successful launch, later launches should work normally.
 
 The app stores the resulting GitHub OAuth token in Keychain on macOS or Windows Credential Manager on Windows and uses it for Copilot usage requests.
 
+#### GitHub Enterprise Cloud (fonction expérimentale)
+
+Les réglages permettent de choisir un seul compte Copilot actif : GitHub.com ou un hôte GitHub Enterprise Cloud de la forme `<tenant>.ghe.com`. La clé GitHub.com historique est conservée pour les installations existantes ; les jetons d’autres hôtes restent dans le coffre-fort, mais ne sont pas utilisés. La déconnexion supprime uniquement le jeton de l’hôte actif.
+
+La connexion et l’API interne de quota Copilot sur GitHub Enterprise Cloud n’ont pas été vérifiées sur une instance réelle ; aucune compatibilité n’est garantie. GHES auto-hébergé n’est pas pris en charge. Après une connexion OAuth, le chargement du quota peut échouer et l’erreur reste visible.
+
+L’application ne renouvelle pas les jetons Copilot. Si la réponse OAuth contient une expiration ou un jeton de renouvellement, le jeton n’est pas enregistré et l’interface indique que cette durée de vie n’est pas prise en charge. Si un jeton déjà enregistré expire ou est révoqué, reconnectez le compte ; aucun jeton personnel (PAT) de remplacement n’est demandé.
+
 ### Claude
 
 Click **Sign in to Claude** in the usage panel or `Settings > Accounts`, then complete sign-in in your browser. AI Usage keeps its own connection and renews it automatically, including when Claude Code is not running. Claude Code is not required for this connection.

@@ -58,7 +58,8 @@ internal sealed class NotificationService : IDisposable
         DisplayPreferences preferences,
         Localizer localizer,
         DateTimeOffset now,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<bool>? isCurrent = null)
     {
         if (!IsAvailable)
         {
@@ -86,6 +87,7 @@ internal sealed class NotificationService : IDisposable
         try
         {
             var results = await coreClient.EvaluateSchedulesAsync(evaluations, now, cancellationToken);
+            if (isCurrent?.Invoke() == false) return;
             for (var index = 0; index < results.Count; index++)
             {
                 var result = results[index];
@@ -117,6 +119,8 @@ internal sealed class NotificationService : IDisposable
         {
             logStore.Append(AppLogLevel.Error, "notifications", $"Shared-core schedule evaluation failed: {error.Message}");
         }
+
+        if (isCurrent?.Invoke() == false) return;
 
         if (preferences.ShowCodexResetNotifications || preferences.ShowCodexScheduledResetNotifications)
         {

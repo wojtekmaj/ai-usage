@@ -30,6 +30,14 @@ internal sealed class UsageStore
         Save();
     }
 
+    public void ClearCopilotAlertStates()
+    {
+        state.AlertStates = state.AlertStates
+            .Where(item => !item.Key.StartsWith("CopilotMonthly-", StringComparison.Ordinal))
+            .ToDictionary(item => item.Key, item => item.Value);
+        Save();
+    }
+
     public void AddResetMarker(string marker)
     {
         state.ResetMarkers.Add(marker);

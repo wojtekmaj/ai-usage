@@ -11,7 +11,8 @@ pub use claude::refresh as refresh_claude;
 pub use claude_session::{refresh_session as refresh_claude_session, sign_in as sign_in_claude};
 
 pub use copilot::{
-    CopilotDeviceCode, CopilotPollResult, poll_copilot_token, request_copilot_device_code,
+    CopilotDeviceCode, CopilotHost, CopilotPollResult, poll_copilot_token,
+    request_copilot_device_code,
 };
 
 pub async fn preheat_codex() -> Result<(), ProviderError> {
@@ -35,6 +36,7 @@ pub enum ProviderError {
 }
 
 pub async fn refresh_all(
+    copilot_host: &CopilotHost,
     copilot_token: Option<&str>,
     claude_credentials_json: Option<&str>,
     now: DateTime<Utc>,
@@ -42,7 +44,7 @@ pub async fn refresh_all(
     let (codex, claude, copilot) = tokio::join!(
         codex::refresh(now),
         claude::refresh(claude_credentials_json, now),
-        copilot::refresh(copilot_token, now),
+        copilot::refresh(copilot_host, copilot_token, now),
     );
     vec![codex, claude, copilot]
 }

@@ -5,13 +5,16 @@ namespace AiUsage.Windows.Services;
 
 internal sealed class AppEnvironment : IDisposable
 {
-    private const string CopilotTokenAccount = "copilot.github-oauth-token";
     private readonly SemaphoreSlim refreshLock = new(1, 1);
     private readonly CancellationTokenSource lifetime = new();
     private Task? refreshLoop;
     private CancellationTokenSource? refreshLoopCancellation;
     private CancellationTokenSource? copilotSignIn;
     private CancellationTokenSource? claudeSignIn;
+    private long copilotRefreshGeneration;
+    private long copilotSignInAttemptGeneration;
+    private long copilotPhaseGeneration;
+    private string? copilotPhaseHost;
 
     public AppEnvironment()
     {
@@ -74,6 +77,12 @@ internal sealed class AppEnvironment : IDisposable
 
     public CopilotDeviceCode? PendingCopilotDeviceCode { get; private set; }
 
+    public CopilotSignInPhase CopilotPhase { get; private set; }
+
+    public bool IsSigningInCopilot => CopilotPhase != CopilotSignInPhase.Idle;
+
+    public string? CopilotSignInError { get; private set; }
+
     public event EventHandler? Changed;
 
     public void Start()
@@ -87,20 +96,27 @@ internal sealed class AppEnvironment : IDisposable
         }
     }
 
-    public async Task RefreshAsync(CancellationToken cancellationToken = default)
+    public async Task RefreshAsync(CancellationToken cancellationToken = default, bool waitForExisting = false)
     {
-        if (!await refreshLock.WaitAsync(0, cancellationToken))
+        if (waitForExisting)
+        {
+            await refreshLock.WaitAsync(cancellationToken);
+        }
+        else if (!await refreshLock.WaitAsync(0, cancellationToken))
         {
             return;
         }
         IsRefreshing = true;
+        var generation = copilotRefreshGeneration;
+        var copilotHost = Settings.CopilotHost;
         OnChanged();
         try
         {
             var previous = Snapshots.ToDictionary();
-            var token = Credentials.Load(CopilotTokenAccount);
+            var token = Credentials.Load(CopilotHostAddress.TokenAccount(copilotHost));
             var session = ClaudeSession.Load();
-            var refreshedSnapshots = await Core.RefreshAsync(token, session is null ? null : "{}", cancellationToken);
+            var refreshedSnapshots = await Core.RefreshAsync(copilotHost, token, session is null ? null : "{}", cancellationToken);
+            if (generation != copilotRefreshGeneration) return;
             var updated = refreshedSnapshots.ToDictionary(snapshot => snapshot.Provider);
             if (session is not null)
             {
@@ -128,6 +144,7 @@ internal sealed class AppEnvironment : IDisposable
             {
                 ClaudeSignInError = null;
             }
+            if (generation != copilotRefreshGeneration) return;
 
             Snapshots = updated;
             Usage.SaveSnapshots(Snapshots);
@@ -151,20 +168,48 @@ internal sealed class AppEnvironment : IDisposable
                 Settings.Preferences,
                 Localizer,
                 DateTimeOffset.UtcNow,
-                cancellationToken);
+                cancellationToken,
+                () => generation == copilotRefreshGeneration);
+            if (generation != copilotRefreshGeneration)
+            {
+                Usage.ClearCopilotAlertStates();
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
         }
         catch (Exception error)
         {
-            Logs.Append(AppLogLevel.Error, "refresh", error.Message);
+            if (generation == copilotRefreshGeneration)
+            {
+                Logs.Append(AppLogLevel.Error, "refresh", error.Message);
+                if (HasCopilotToken())
+                {
+                    CopilotSignInError = error.Message;
+                    var now = DateTimeOffset.UtcNow;
+                    Snapshots[ProviderId.Copilot] = new ProviderSnapshot(
+                        ProviderId.Copilot,
+                        ProviderAuthState.Configured,
+                        ProviderFetchState.Failed,
+                        now,
+                        [new UsageMetric(UsageMetricKind.CopilotMonthly, null, null, null, MetricUnit.Credits, null, now, null)],
+                        error.Message,
+                        "Shared Rust core");
+                    Usage.SaveSnapshots(Snapshots);
+                    OnChanged();
+                }
+            }
         }
         finally
         {
+            var hostChanged = generation != copilotRefreshGeneration;
             IsRefreshing = false;
             refreshLock.Release();
             OnChanged();
+            if (hostChanged && !lifetime.IsCancellationRequested)
+            {
+                _ = RefreshAsync(lifetime.Token);
+            }
         }
     }
 
@@ -254,37 +299,107 @@ internal sealed class AppEnvironment : IDisposable
         return result.Snapshot;
     }
 
-    public async Task SignInToCopilotAsync()
+    public async Task SignInToCopilotAsync(string requestedHost, bool requireEnterprise = false)
     {
+        if (CopilotPhase != CopilotSignInPhase.Idle) return;
+        if (!CopilotHostAddress.TryParse(requestedHost, out var host, out var isGitHub))
+        {
+            CopilotSignInError = "copilotHostInvalid";
+            OnChanged();
+            return;
+        }
+        if (requireEnterprise && isGitHub)
+        {
+            CopilotSignInError = "copilotGheHostInvalid";
+            OnChanged();
+            return;
+        }
+
+        var previousHost = Settings.CopilotHost;
+        var didSwitchHost = !string.Equals(previousHost, host, StringComparison.Ordinal);
+        SelectCopilotHost(host);
+        var signInGeneration = copilotRefreshGeneration;
+        var signInRefreshGeneration = signInGeneration;
+        if (didSwitchHost && HasCopilotToken())
+        {
+            CopilotSignInError = null;
+            var refreshGeneration = copilotRefreshGeneration;
+            SetCopilotPhase(CopilotSignInPhase.Refreshing, host, refreshGeneration);
+            try
+            {
+                await RefreshAsync(lifetime.Token, waitForExisting: true);
+            }
+            finally
+            {
+                CompleteCopilotRefreshPhase(host, refreshGeneration);
+            }
+            return;
+        }
+
+        copilotSignInAttemptGeneration++;
+        var signInAttemptGeneration = copilotSignInAttemptGeneration;
         copilotSignIn?.Cancel();
         copilotSignIn?.Dispose();
-        copilotSignIn = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
-        var cancellationToken = copilotSignIn.Token;
+        var signIn = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        copilotSignIn = signIn;
+        var cancellationToken = signIn.Token;
+        CopilotSignInError = null;
+        SetCopilotPhase(CopilotSignInPhase.Authenticating);
         try
         {
-            var code = await Core.RequestCopilotDeviceCodeAsync(cancellationToken);
-            PendingCopilotDeviceCode = code;
+            var code = await Core.RequestCopilotDeviceCodeAsync(host, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!CopilotSignInIsCurrent(host, signInGeneration, signInAttemptGeneration, signIn)) return;
+            if (!CopilotHostAddress.IsSafeVerificationUri(host, code.VerificationUri))
+            {
+                throw new InvalidOperationException("GitHub sign-in returned an unsafe verification URL.");
+            }
+            if (code.ExpiresIn == 0)
+            {
+                throw new InvalidOperationException("GitHub sign-in returned an expired device code.");
+            }
+            PendingCopilotDeviceCode = code with { VerificationUri = $"https://{host}/login/device" };
             OnChanged();
-            OpenUrl(code.VerificationUri);
-            var expiresAt = DateTimeOffset.UtcNow.AddSeconds(code.ExpiresIn);
-            var delay = code.Interval;
+            OpenUrl(PendingCopilotDeviceCode.VerificationUri);
+            var expiresAt = DateTimeOffset.UtcNow.AddSeconds(Math.Min(code.ExpiresIn, 3_600UL));
+            var delay = Math.Clamp(code.Interval, 1UL, 60UL);
             while (DateTimeOffset.UtcNow < expiresAt)
             {
                 await Task.Delay(TimeSpan.FromSeconds(delay), cancellationToken);
-                var result = await Core.PollCopilotTokenAsync(code.DeviceCode, delay, cancellationToken);
+                var result = await Core.PollCopilotTokenAsync(host, code.DeviceCode, delay, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!CopilotSignInIsCurrent(host, signInGeneration, signInAttemptGeneration, signIn)) return;
                 if (string.Equals(result.Status, "complete", StringComparison.OrdinalIgnoreCase) && result.AccessToken is not null)
                 {
-                    Credentials.Save(CopilotTokenAccount, result.AccessToken);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    Credentials.Save(CopilotHostAddress.TokenAccount(host), result.AccessToken);
+                    copilotRefreshGeneration++;
+                    signInRefreshGeneration = copilotRefreshGeneration;
+                    CopilotSignInError = null;
+                    InvalidateCopilotState();
                     PendingCopilotDeviceCode = null;
-                    OnChanged();
-                    await RefreshAsync(cancellationToken);
+                    if (ReferenceEquals(copilotSignIn, signIn))
+                    {
+                        copilotSignIn = null;
+                        signIn.Dispose();
+                    }
+                    var refreshGeneration = copilotRefreshGeneration;
+                    SetCopilotPhase(CopilotSignInPhase.Refreshing, host, refreshGeneration);
+                    try
+                    {
+                        await RefreshAsync(lifetime.Token, waitForExisting: true);
+                    }
+                    finally
+                    {
+                        CompleteCopilotRefreshPhase(host, refreshGeneration);
+                    }
                     return;
                 }
                 if (string.Equals(result.Status, "expired", StringComparison.OrdinalIgnoreCase))
                 {
                     throw new InvalidOperationException("GitHub sign-in expired before it was completed.");
                 }
-                delay = result.RetryAfterSeconds ?? delay;
+                delay = Math.Clamp(result.RetryAfterSeconds ?? delay, 1UL, 60UL);
             }
             throw new InvalidOperationException("GitHub sign-in expired before it was completed.");
         }
@@ -293,17 +408,95 @@ internal sealed class AppEnvironment : IDisposable
         }
         catch (Exception error)
         {
-            Logs.Append(AppLogLevel.Error, "copilot", error.Message);
-            PendingCopilotDeviceCode = null;
-            OnChanged();
+            if (OwnsCopilotSignInAttempt(host, signInAttemptGeneration))
+            {
+                CopilotSignInError = error.Message;
+                Logs.Append(AppLogLevel.Error, "copilot", error.Message);
+                if (CopilotPhase == CopilotSignInPhase.Refreshing)
+                {
+                    CompleteCopilotRefreshPhase(host, signInRefreshGeneration);
+                }
+            }
+        }
+        finally
+        {
+            if (ReferenceEquals(copilotSignIn, signIn))
+            {
+                PendingCopilotDeviceCode = null;
+                copilotSignIn = null;
+                signIn.Dispose();
+                if (CopilotPhase == CopilotSignInPhase.Authenticating)
+                {
+                    SetCopilotPhase(CopilotSignInPhase.Idle);
+                }
+                else
+                {
+                    OnChanged();
+                }
+            }
+            if (didSwitchHost
+                && signInGeneration == copilotRefreshGeneration
+                && string.Equals(Settings.CopilotHost, host, StringComparison.Ordinal))
+            {
+                SelectCopilotHost(previousHost);
+                _ = RefreshAsync(lifetime.Token);
+            }
         }
     }
+
+    public void CancelCopilotSignIn()
+    {
+        if (CopilotPhase == CopilotSignInPhase.Authenticating)
+        {
+            copilotSignInAttemptGeneration++;
+            copilotSignIn?.Cancel();
+        }
+    }
+
+    private void SetCopilotPhase(CopilotSignInPhase phase, string? host = null, long generation = 0)
+    {
+        CopilotPhase = phase;
+        copilotPhaseHost = phase == CopilotSignInPhase.Refreshing ? host : null;
+        copilotPhaseGeneration = phase == CopilotSignInPhase.Refreshing ? generation : 0;
+        OnChanged();
+    }
+
+    private void CompleteCopilotRefreshPhase(string host, long generation)
+    {
+        if (CopilotPhase == CopilotSignInPhase.Refreshing
+            && copilotPhaseGeneration == generation
+            && copilotPhaseHost == host
+            && generation == copilotRefreshGeneration
+            && string.Equals(Settings.CopilotHost, host, StringComparison.Ordinal))
+        {
+            SetCopilotPhase(CopilotSignInPhase.Idle);
+        }
+    }
+
+    private bool OwnsCopilotSignInAttempt(string host, long attemptGeneration) =>
+        attemptGeneration == copilotSignInAttemptGeneration
+        && string.Equals(Settings.CopilotHost, host, StringComparison.Ordinal);
+
+    private bool CopilotSignInIsCurrent(
+        string host,
+        long generation,
+        long attemptGeneration,
+        CancellationTokenSource signIn) =>
+        !signIn.IsCancellationRequested
+        && ReferenceEquals(copilotSignIn, signIn)
+        && generation == copilotRefreshGeneration
+        && OwnsCopilotSignInAttempt(host, attemptGeneration);
 
     public async Task SignOutFromCopilotAsync()
     {
         copilotSignIn?.Cancel();
+        CopilotSignInError = null;
         PendingCopilotDeviceCode = null;
-        Credentials.Delete(CopilotTokenAccount);
+        copilotRefreshGeneration++;
+        copilotSignInAttemptGeneration++;
+        SetCopilotPhase(CopilotSignInPhase.Idle);
+        Credentials.Delete(CopilotHostAddress.TokenAccount(Settings.CopilotHost));
+        InvalidateCopilotState();
         await RefreshAsync(lifetime.Token);
     }
 
@@ -311,7 +504,7 @@ internal sealed class AppEnvironment : IDisposable
     {
         try
         {
-            return !string.IsNullOrWhiteSpace(Credentials.Load(CopilotTokenAccount));
+            return !string.IsNullOrWhiteSpace(Credentials.Load(CopilotHostAddress.TokenAccount(Settings.CopilotHost)));
         }
         catch
         {
@@ -319,11 +512,39 @@ internal sealed class AppEnvironment : IDisposable
         }
     }
 
+    private void SelectCopilotHost(string host)
+    {
+        if (string.Equals(Settings.CopilotHost, host, StringComparison.Ordinal)) return;
+        copilotRefreshGeneration++;
+        copilotSignInAttemptGeneration++;
+        copilotSignIn?.Cancel();
+        SetCopilotPhase(CopilotSignInPhase.Idle);
+        InvalidateCopilotState();
+        Settings.SetCopilotHost(host);
+        Logs.Append(AppLogLevel.Info, "copilot", $"Active Copilot host changed to {host}; previous usage data was invalidated.");
+    }
+
+    private void InvalidateCopilotState()
+    {
+        var now = DateTimeOffset.UtcNow;
+        Snapshots[ProviderId.Copilot] = new ProviderSnapshot(
+            ProviderId.Copilot,
+            ProviderAuthState.SignedOut,
+            ProviderFetchState.MissingAuth,
+            null,
+            [new UsageMetric(UsageMetricKind.CopilotMonthly, null, null, null, MetricUnit.Credits, null, now, null)],
+            null,
+            null);
+        Usage.ClearCopilotAlertStates();
+        Usage.SaveSnapshots(Snapshots);
+        OnChanged();
+    }
+
     public void OpenProviderSettings(ProviderId provider) => OpenUrl(provider switch
     {
         ProviderId.Codex => "https://chatgpt.com/codex/cloud/settings/usage",
         ProviderId.Claude => "https://claude.ai/settings/usage",
-        ProviderId.Copilot => "https://github.com/settings/copilot/features",
+        ProviderId.Copilot => CopilotHostAddress.SettingsUrl(Settings.CopilotHost),
         _ => "https://github.com/wojtekmaj/ai-usage",
     });
 
@@ -332,6 +553,7 @@ internal sealed class AppEnvironment : IDisposable
         Settings.Changed -= SettingsChanged;
         Updates.Changed -= UpdatesChanged;
         lifetime.Cancel();
+        copilotSignInAttemptGeneration++;
         claudeSignIn?.Cancel();
         refreshLoopCancellation?.Cancel();
         refreshLoopCancellation?.Dispose();

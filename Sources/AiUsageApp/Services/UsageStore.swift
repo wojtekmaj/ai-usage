@@ -45,6 +45,12 @@ final class UsageStore {
         defaults.set(data, forKey: alertsKey)
     }
 
+    func clearCopilotAlertStates() {
+        var states = loadAlertStates()
+        states = states.filter { !$0.key.hasPrefix("copilotMonthly-") }
+        saveAlertStates(states)
+    }
+
     func loadResetMarkers() -> Set<String> {
         let stored = defaults.stringArray(forKey: resetMarkersKey) ?? []
         return Set(stored)
