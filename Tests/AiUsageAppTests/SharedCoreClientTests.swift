@@ -13,7 +13,7 @@ struct SharedCoreClientTests {
         let response = Data(
             #"""
             {
-              "protocolVersion": 1,
+              "protocolVersion": 2,
               "ok": true,
               "data": {
                 "provider": "codex",
@@ -48,7 +48,7 @@ struct SharedCoreClientTests {
     @Test
     func rejectsAnIncompatibleProtocolVersion() throws {
         let response = Data(
-            #"{"protocolVersion":2,"ok":true,"data":{"value":"ignored"}}"#.utf8
+            #"{"protocolVersion":1,"ok":true,"data":{"value":"ignored"}}"#.utf8
         )
 
         #expect(throws: SharedCoreError.self) {
@@ -103,7 +103,7 @@ struct SharedCoreClientTests {
         let outputLength = 32 * 1_024
         let script = """
         printf '%*s' \(outputLength) '' >&2
-        printf '{"protocolVersion":1,"ok":true,"data":{"value":"'
+        printf '{"protocolVersion":2,"ok":true,"data":{"value":"'
         printf '%*s' \(outputLength) '' | tr ' ' x
         printf '"}}'
         """

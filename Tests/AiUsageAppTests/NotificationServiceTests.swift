@@ -126,6 +126,39 @@ struct NotificationServiceTests {
 
     @Test
     @MainActor
+    func processRefreshDoesNotSendOrPersistAlertsWhenGenerationIsStale() async {
+        let defaultsSuiteName = "NotificationServiceTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: defaultsSuiteName)!
+        defer { defaults.removePersistentDomain(forName: defaultsSuiteName) }
+
+        let now = Date(timeIntervalSince1970: 1_776_056_400)
+        let resetAt = Date(timeIntervalSince1970: 1_777_420_800)
+        var deliveredRequests: [UNNotificationRequest] = []
+        let usageStore = UsageStore(defaults: defaults)
+        let service = NotificationService(
+            usageStore: usageStore,
+            logStore: LogStore(defaults: defaults),
+            notificationCenter: NotificationCenterClient(
+                requestAuthorization: {},
+                addRequest: { deliveredRequests.append($0) }
+            ),
+            scheduleEvaluationClient: Self.notifyingScheduleEvaluationClient
+        )
+
+        await service.processRefresh(
+            previousSnapshots: [.copilot: Self.makeSnapshot(remainingFraction: 0.8, now: now, resetAt: resetAt)],
+            newSnapshots: [.copilot: Self.makeSnapshot(remainingFraction: 0.3, now: now, resetAt: resetAt)],
+            preferences: .default,
+            now: now,
+            isCurrent: { false }
+        )
+
+        #expect(deliveredRequests.isEmpty)
+        #expect(usageStore.loadAlertStates().isEmpty)
+    }
+
+    @Test
+    @MainActor
     func processRefreshSendsClaudeEarlyResetNotification() async {
         let defaultsSuiteName = "NotificationServiceTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: defaultsSuiteName)!

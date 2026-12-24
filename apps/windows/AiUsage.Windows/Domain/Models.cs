@@ -47,6 +47,13 @@ internal enum ClaudeReconnectPhase
     SigningIn,
 }
 
+internal enum CopilotSignInPhase
+{
+    Idle,
+    Authenticating,
+    Refreshing,
+}
+
 internal enum ProviderAuthState
 {
     [JsonStringEnumMemberName("signedOut")]
@@ -228,6 +235,8 @@ internal sealed class DisplayPreferences
     public int RefreshIntervalMinutes { get; set; } = 5;
 
     public AppLanguage Language { get; set; } = AppLanguage.EnglishUS;
+
+    public string CopilotHost { get; set; } = "github.com";
 
     public MenuBarMetric CodexMenuBarMetric { get; set; } = MenuBarMetric.Weekly;
 

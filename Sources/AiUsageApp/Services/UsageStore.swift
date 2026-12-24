@@ -1,6 +1,11 @@
 import Foundation
 
 final class UsageStore {
+    private struct PersistedSnapshots: Codable {
+        var snapshots: [ProviderSnapshot]
+        var copilotIdentity: String?
+    }
+
     private let defaults: UserDefaults
     private let snapshotsKey = "providerSnapshots"
     private let alertsKey = "usageAlertStates"
@@ -10,22 +15,62 @@ final class UsageStore {
         self.defaults = defaults
     }
 
-    func loadSnapshots() -> [ProviderID: ProviderSnapshot] {
-        guard let data = defaults.data(forKey: snapshotsKey),
-              let snapshots = try? decoder.decode([ProviderSnapshot].self, from: data) else {
-            return [:]
+    func loadSnapshots(
+        copilotIdentity: String? = nil,
+        identityIsKnown: Bool = true
+    ) -> [ProviderID: ProviderSnapshot] {
+        guard let persisted = readPersistedSnapshots() else { return [:] }
+        var snapshots = Dictionary(uniqueKeysWithValues: persisted.snapshots.map { ($0.provider, $0) })
+
+        guard identityIsKnown else {
+            snapshots.removeValue(forKey: .copilot)
+            return snapshots
         }
 
-        return Dictionary(uniqueKeysWithValues: snapshots.map { ($0.provider, $0) })
+        guard let copilotIdentity, persisted.identity == copilotIdentity else {
+            snapshots.removeValue(forKey: .copilot)
+            clearCopilotAlertStates()
+            saveSnapshots(snapshots, copilotIdentity: copilotIdentity)
+            return snapshots
+        }
+
+        return snapshots
     }
 
-    func saveSnapshots(_ snapshots: [ProviderID: ProviderSnapshot]) {
-        let values = snapshots.values.sorted { $0.provider.rawValue < $1.provider.rawValue }
-        guard let data = try? encoder.encode(values) else {
+    func saveSnapshots(
+        _ snapshots: [ProviderID: ProviderSnapshot],
+        copilotIdentity: String? = nil,
+        identityIsKnown: Bool = true
+    ) {
+        var snapshotsToSave = snapshots
+        var identityToSave = copilotIdentity
+        if identityIsKnown == false {
+            if let persisted = readPersistedSnapshots() {
+                if let previousCopilotSnapshot = persisted.snapshots.first(where: { $0.provider == .copilot }) {
+                    snapshotsToSave[.copilot] = previousCopilotSnapshot
+                } else {
+                    snapshotsToSave.removeValue(forKey: .copilot)
+                }
+                identityToSave = persisted.identity
+            }
+        }
+        let values = snapshotsToSave.values.sorted { $0.provider.rawValue < $1.provider.rawValue }
+        guard let data = try? encoder.encode(PersistedSnapshots(snapshots: values, copilotIdentity: identityToSave)) else {
             return
         }
 
         defaults.set(data, forKey: snapshotsKey)
+    }
+
+    private func readPersistedSnapshots() -> (snapshots: [ProviderSnapshot], identity: String?)? {
+        guard let data = defaults.data(forKey: snapshotsKey) else { return nil }
+        if let archive = try? decoder.decode(PersistedSnapshots.self, from: data) {
+            return (archive.snapshots, archive.copilotIdentity)
+        }
+        if let legacySnapshots = try? decoder.decode([ProviderSnapshot].self, from: data) {
+            return (legacySnapshots, nil)
+        }
+        return nil
     }
 
     func loadAlertStates() -> [String: UsageAlertState] {
@@ -43,6 +88,12 @@ final class UsageStore {
         }
 
         defaults.set(data, forKey: alertsKey)
+    }
+
+    func clearCopilotAlertStates() {
+        var states = loadAlertStates()
+        states = states.filter { !$0.key.hasPrefix("copilotMonthly-") }
+        saveAlertStates(states)
     }
 
     func loadResetMarkers() -> Set<String> {

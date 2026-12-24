@@ -84,7 +84,8 @@ final class NotificationService {
         previousSnapshots: [ProviderID: ProviderSnapshot],
         newSnapshots: [ProviderID: ProviderSnapshot],
         preferences: DisplayPreferences,
-        now: Date
+        now: Date,
+        isCurrent: () -> Bool = { true }
     ) async {
         let localizer = Localizer(language: preferences.language)
         registerCodexResetCategory(localizer: localizer)
@@ -92,6 +93,7 @@ final class NotificationService {
         var resetMarkers = usageStore.loadResetMarkers()
         var evaluationKeys: [String] = []
         var evaluations: [ScheduleEvaluationRequest] = []
+        var pendingNotifications: [(identifier: String, title: String, body: String)] = []
 
         for snapshot in newSnapshots.values {
             guard snapshot.fetchState == .ok else {
@@ -138,11 +140,11 @@ final class NotificationService {
                     result: result
                 )
                 if result.shouldNotify {
-                    sendNotification(
+                    pendingNotifications.append((
                         identifier: "\(evaluation.direction.rawValue)-\(evaluation.metric.kind.rawValue)-\(now.timeIntervalSince1970)",
                         title: title(for: evaluation.metric.kind, direction: evaluation.direction, localizer: localizer),
                         body: body(actualRemaining: result.actualRemaining, expectedRemaining: result.expectedRemaining, localizer: localizer)
-                    )
+                    ))
                 }
             }
         } catch {
@@ -150,6 +152,14 @@ final class NotificationService {
                 level: .error,
                 category: "notifications",
                 message: "Shared-core schedule evaluation failed: \(error.localizedDescription)"
+            )
+        }
+        guard isCurrent() else { return }
+        for notification in pendingNotifications {
+            sendNotification(
+                identifier: notification.identifier,
+                title: notification.title,
+                body: notification.body
             )
         }
 

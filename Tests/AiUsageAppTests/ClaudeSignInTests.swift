@@ -12,7 +12,7 @@ struct ClaudeSignInTests {
             *'"command":"signInClaude"'*) ;;
             *) exit 1 ;;
         esac
-        echo '{"protocolVersion":1,"ok":true,"data":"credentials"}'
+        echo '{"protocolVersion":2,"ok":true,"data":"credentials"}'
         """)
         defer { try? FileManager.default.removeItem(at: executable.deletingLastPathComponent()) }
 

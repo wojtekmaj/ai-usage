@@ -25,6 +25,16 @@ internal sealed class UsageViewFactory(AppEnvironment environment)
         {
             panel.Children.Add(CreateClaudeConnection());
         }
+        else if (provider == ProviderId.Copilot
+            && (environment.HasCopilotToken() is null || environment.CopilotCredentialUnavailable))
+        {
+            panel.Children.Add(new TextBlock
+            {
+                Text = localizer.Text("copilotCredentialUnavailable"),
+                Foreground = SecondaryBrush,
+                TextWrapping = TextWrapping.Wrap,
+            });
+        }
         else if (snapshot is null || snapshot.FetchState == ProviderFetchState.MissingAuth)
         {
             panel.Children.Add(new TextBlock
@@ -40,7 +50,9 @@ internal sealed class UsageViewFactory(AppEnvironment environment)
                 IsOpen = true,
                 Severity = InfoBarSeverity.Error,
                 Title = localizer.Text("fetchFailed"),
-                Message = snapshot.ErrorDescription,
+                Message = provider == ProviderId.Copilot
+                    ? localizer.Text("copilotQuotaRefreshFailed")
+                    : snapshot.ErrorDescription,
             });
         }
 

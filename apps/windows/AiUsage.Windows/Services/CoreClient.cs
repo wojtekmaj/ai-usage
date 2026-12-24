@@ -6,15 +6,16 @@ namespace AiUsage.Windows.Services;
 
 internal sealed class CoreClient
 {
-    private const int ProtocolVersion = 1;
+    private const int ProtocolVersion = 2;
 
     public async Task<IReadOnlyList<ProviderSnapshot>> RefreshAsync(
+        string copilotHost,
         string? copilotToken,
         string? claudeCredentialsJson,
         CancellationToken cancellationToken)
     {
         var snapshots = await SendAsync<RefreshRequest, List<ProviderSnapshot>>(
-            new RefreshRequest(ProtocolVersion, "refresh", copilotToken, claudeCredentialsJson, DateTimeOffset.UtcNow),
+            new RefreshRequest(ProtocolVersion, "refresh", copilotHost, copilotToken, claudeCredentialsJson, DateTimeOffset.UtcNow),
             cancellationToken);
         var providers = snapshots.Select(snapshot => snapshot.Provider).ToHashSet();
         if (snapshots.Count != Enum.GetValues<ProviderId>().Length
@@ -60,10 +61,10 @@ internal sealed class CoreClient
         return result;
     }
 
-    public async Task<CopilotDeviceCode> RequestCopilotDeviceCodeAsync(CancellationToken cancellationToken)
+    public async Task<CopilotDeviceCode> RequestCopilotDeviceCodeAsync(string copilotHost, CancellationToken cancellationToken)
     {
         return await SendAsync<DeviceCodeRequest, CopilotDeviceCode>(
-            new DeviceCodeRequest(ProtocolVersion, "requestCopilotDeviceCode"),
+            new DeviceCodeRequest(ProtocolVersion, "requestCopilotDeviceCode", copilotHost),
             cancellationToken);
     }
 
@@ -75,12 +76,13 @@ internal sealed class CoreClient
     }
 
     public async Task<CopilotPollResult> PollCopilotTokenAsync(
+        string copilotHost,
         string deviceCode,
         ulong defaultInterval,
         CancellationToken cancellationToken)
     {
         return await SendAsync<PollTokenRequest, CopilotPollResult>(
-            new PollTokenRequest(ProtocolVersion, "pollCopilotToken", deviceCode, defaultInterval),
+            new PollTokenRequest(ProtocolVersion, "pollCopilotToken", copilotHost, deviceCode, defaultInterval),
             cancellationToken);
     }
 

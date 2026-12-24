@@ -5,13 +5,13 @@ use serde_json::{Value, to_value};
 use crate::{
     models::{UsageAlertDirection, UsageAlertState, UsageMetric},
     providers::{
-        poll_copilot_token, preheat_codex, refresh_all, refresh_claude, refresh_claude_session,
-        request_copilot_device_code, sign_in_claude,
+        CopilotHost, poll_copilot_token, preheat_codex, refresh_all, refresh_claude,
+        refresh_claude_session, request_copilot_device_code, sign_in_claude,
     },
     schedule::{EvaluationResult, evaluate},
 };
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,6 +29,7 @@ pub struct CoreRequest {
 )]
 pub enum CoreCommand {
     Refresh {
+        copilot_host: String,
         copilot_token: Option<String>,
         claude_credentials_json: Option<String>,
         now: Option<DateTime<Utc>>,
@@ -44,8 +45,11 @@ pub enum CoreCommand {
         claude_credentials_json: String,
         now: Option<DateTime<Utc>>,
     },
-    RequestCopilotDeviceCode,
+    RequestCopilotDeviceCode {
+        copilot_host: String,
+    },
     PollCopilotToken {
+        copilot_host: String,
         device_code: String,
         default_interval: u64,
     },
@@ -125,17 +129,22 @@ pub async fn handle(request: CoreRequest) -> CoreResponse {
 
     match request.command {
         CoreCommand::Refresh {
+            copilot_host,
             copilot_token,
             claude_credentials_json,
             now,
-        } => CoreResponse::success(
-            refresh_all(
-                copilot_token.as_deref(),
-                claude_credentials_json.as_deref(),
-                now.unwrap_or_else(Utc::now),
-            )
-            .await,
-        ),
+        } => match CopilotHost::parse(&copilot_host) {
+            Ok(host) => CoreResponse::success(
+                refresh_all(
+                    &host,
+                    copilot_token.as_deref(),
+                    claude_credentials_json.as_deref(),
+                    now.unwrap_or_else(Utc::now),
+                )
+                .await,
+            ),
+            Err(error) => CoreResponse::failure("invalidCopilotHost", error.to_string()),
+        },
         CoreCommand::RefreshClaude {
             claude_credentials_json,
             now,
@@ -146,10 +155,17 @@ pub async fn handle(request: CoreRequest) -> CoreResponse {
             )
             .await,
         ),
-        CoreCommand::RequestCopilotDeviceCode => match request_copilot_device_code().await {
-            Ok(response) => CoreResponse::success(response),
-            Err(error) => CoreResponse::failure("githubDeviceFlowFailed", error.to_string()),
-        },
+        CoreCommand::RequestCopilotDeviceCode { copilot_host } => {
+            match CopilotHost::parse(&copilot_host) {
+                Ok(host) => match request_copilot_device_code(&host).await {
+                    Ok(response) => CoreResponse::success(response),
+                    Err(error) => {
+                        CoreResponse::failure("githubDeviceFlowFailed", error.to_string())
+                    }
+                },
+                Err(error) => CoreResponse::failure("invalidCopilotHost", error.to_string()),
+            }
+        }
         CoreCommand::SignInClaude { callback_message } => {
             match sign_in_claude(callback_message.as_deref()).await {
                 Ok(credentials) => CoreResponse::success(credentials),
@@ -163,11 +179,15 @@ pub async fn handle(request: CoreRequest) -> CoreResponse {
             refresh_claude_session(&claude_credentials_json, now.unwrap_or_else(Utc::now)).await,
         ),
         CoreCommand::PollCopilotToken {
+            copilot_host,
             device_code,
             default_interval,
-        } => match poll_copilot_token(&device_code, default_interval).await {
-            Ok(response) => CoreResponse::success(response),
-            Err(error) => CoreResponse::failure("githubDeviceFlowFailed", error.to_string()),
+        } => match CopilotHost::parse(&copilot_host) {
+            Ok(host) => match poll_copilot_token(&host, &device_code, default_interval).await {
+                Ok(response) => CoreResponse::success(response),
+                Err(error) => CoreResponse::failure("githubDeviceFlowFailed", error.to_string()),
+            },
+            Err(error) => CoreResponse::failure("invalidCopilotHost", error.to_string()),
         },
         CoreCommand::PreheatCodex => match preheat_codex().await {
             Ok(()) => CoreResponse::success(true),
@@ -238,6 +258,36 @@ mod tests {
         .unwrap_err();
 
         assert!(error.to_string().contains("protocolVersion"));
+    }
+
+    #[test]
+    fn legacy_refresh_request_cannot_be_deserialized_without_a_host_binding() {
+        let error = serde_json::from_value::<CoreRequest>(json!({
+            "protocolVersion": 1,
+            "command": "refresh",
+            "copilotToken": "opaque-token"
+        }))
+        .unwrap_err();
+
+        assert!(error.to_string().contains("copilotHost"));
+    }
+
+    #[tokio::test]
+    async fn refresh_rejects_an_invalid_host_before_network_access() {
+        let request = serde_json::from_value::<CoreRequest>(json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "command": "refresh",
+            "copilotHost": "api.my-company.ghe.com",
+            "copilotToken": "opaque-token"
+        }))
+        .unwrap();
+
+        let response = handle(request).await;
+        assert!(!response.ok);
+        assert_eq!(
+            response.error.as_ref().map(|error| error.code.as_str()),
+            Some("invalidCopilotHost")
+        );
     }
 
     #[tokio::test]

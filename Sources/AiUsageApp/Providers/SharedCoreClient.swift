@@ -23,12 +23,13 @@ struct ScheduleEvaluationClient: Sendable {
 }
 
 struct SharedCoreClient: Sendable {
-    static let protocolVersion = 1
+    static let protocolVersion = 2
     private static let refreshTimeout: TimeInterval = 40
     private static let requestTimeout: TimeInterval = 40
     private static let preheatTimeout: TimeInterval = 100
 
     func refresh(
+        copilotHost: String,
         copilotToken: String?,
         claudeCredentialsJSON: String?,
         now: Date
@@ -37,6 +38,7 @@ struct SharedCoreClient: Sendable {
             RefreshRequest(
                 protocolVersion: Self.protocolVersion,
                 command: "refresh",
+                copilotHost: copilotHost,
                 copilotToken: copilotToken,
                 claudeCredentialsJson: claudeCredentialsJSON,
                 now: now
@@ -116,20 +118,25 @@ struct SharedCoreClient: Sendable {
         return result
     }
 
-    func requestCopilotDeviceCode() async throws -> CopilotDeviceCode {
+    func requestCopilotDeviceCode(copilotHost: String) async throws -> CopilotDeviceCode {
         let input = try Self.encode(
-            CommandRequest(protocolVersion: Self.protocolVersion, command: "requestCopilotDeviceCode")
+            CopilotDeviceCodeRequest(
+                protocolVersion: Self.protocolVersion,
+                command: "requestCopilotDeviceCode",
+                copilotHost: copilotHost
+            )
         )
         return try await Task.detached(priority: .utility) {
             try Self.execute(input: input, timeout: Self.requestTimeout, as: CopilotDeviceCode.self)
         }.value
     }
 
-    func pollCopilotToken(deviceCode: String, defaultInterval: Int) async throws -> CopilotPollResult {
+    func pollCopilotToken(host: String, deviceCode: String, defaultInterval: Int) async throws -> CopilotPollResult {
         let input = try Self.encode(
             PollCopilotTokenRequest(
                 protocolVersion: Self.protocolVersion,
                 command: "pollCopilotToken",
+                copilotHost: host,
                 deviceCode: deviceCode,
                 defaultInterval: defaultInterval
             )
@@ -370,6 +377,24 @@ struct CopilotPollResult: Decodable, Sendable {
     let accessToken: String?
 }
 
+struct CopilotAuthenticationClient: Sendable {
+    let requestDeviceCode: @Sendable (String) async throws -> CopilotDeviceCode
+    let pollToken: @Sendable (String, String, Int) async throws -> CopilotPollResult
+
+    static let live = CopilotAuthenticationClient(
+        requestDeviceCode: { host in
+            try await SharedCoreClient().requestCopilotDeviceCode(copilotHost: host)
+        },
+        pollToken: { host, deviceCode, defaultInterval in
+            try await SharedCoreClient().pollCopilotToken(
+                host: host,
+                deviceCode: deviceCode,
+                defaultInterval: defaultInterval
+            )
+        }
+    )
+}
+
 struct ClaudeSessionResult: Decodable, Sendable {
     let credentialsJson: String
     let snapshot: ProviderSnapshot
@@ -378,6 +403,7 @@ struct ClaudeSessionResult: Decodable, Sendable {
 private struct RefreshRequest: Encodable {
     let protocolVersion: Int
     let command: String
+    let copilotHost: String
     let copilotToken: String?
     let claudeCredentialsJson: String?
     let now: Date
@@ -395,9 +421,16 @@ private struct CommandRequest: Encodable {
     let command: String
 }
 
+private struct CopilotDeviceCodeRequest: Encodable {
+    let protocolVersion: Int
+    let command: String
+    let copilotHost: String
+}
+
 private struct PollCopilotTokenRequest: Encodable {
     let protocolVersion: Int
     let command: String
+    let copilotHost: String
     let deviceCode: String
     let defaultInterval: Int
 }
