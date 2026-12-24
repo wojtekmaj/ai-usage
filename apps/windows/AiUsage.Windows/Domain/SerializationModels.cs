@@ -60,6 +60,8 @@ internal sealed class PersistedUsage
 {
     public Dictionary<ProviderId, ProviderSnapshot> Snapshots { get; set; } = [];
 
+    public string? CopilotSnapshotIdentity { get; set; }
+
     public Dictionary<string, UsageAlertState> AlertStates { get; set; } = [];
 
     public HashSet<string> ResetMarkers { get; set; } = [];

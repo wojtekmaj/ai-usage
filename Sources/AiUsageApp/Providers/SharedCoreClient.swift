@@ -377,6 +377,24 @@ struct CopilotPollResult: Decodable, Sendable {
     let accessToken: String?
 }
 
+struct CopilotAuthenticationClient: Sendable {
+    let requestDeviceCode: @Sendable (String) async throws -> CopilotDeviceCode
+    let pollToken: @Sendable (String, String, Int) async throws -> CopilotPollResult
+
+    static let live = CopilotAuthenticationClient(
+        requestDeviceCode: { host in
+            try await SharedCoreClient().requestCopilotDeviceCode(copilotHost: host)
+        },
+        pollToken: { host, deviceCode, defaultInterval in
+            try await SharedCoreClient().pollCopilotToken(
+                host: host,
+                deviceCode: deviceCode,
+                defaultInterval: defaultInterval
+            )
+        }
+    )
+}
+
 struct ClaudeSessionResult: Decodable, Sendable {
     let credentialsJson: String
     let snapshot: ProviderSnapshot

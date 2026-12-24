@@ -18,12 +18,24 @@ internal sealed class SettingsStore
 
     public string CopilotHost => Preferences.CopilotHost;
 
-    public void SetCopilotHost(string host)
+    public void SetCopilotHost(string host, bool notify = true)
     {
+        if (string.Equals(Preferences.CopilotHost, host, StringComparison.Ordinal)) return;
+        var previousHost = Preferences.CopilotHost;
         Preferences.CopilotHost = host;
-        Save();
-        Changed?.Invoke(this, EventArgs.Empty);
+        try
+        {
+            SaveAtomically();
+        }
+        catch
+        {
+            Preferences.CopilotHost = previousHost;
+            throw;
+        }
+        if (notify) NotifyChanged();
     }
+
+    public void NotifyChanged() => Changed?.Invoke(this, EventArgs.Empty);
 
     public void Update(Action<DisplayPreferences> update)
     {
@@ -65,6 +77,29 @@ internal sealed class SettingsStore
         File.WriteAllText(
             AppPaths.SettingsFile,
             JsonSerializer.Serialize(Preferences, JsonDefaults.TypeInfo<DisplayPreferences>()));
+    }
+
+    private void SaveAtomically()
+    {
+        AppPaths.EnsureDataDirectory();
+        var temporaryPath = $"{AppPaths.SettingsFile}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.WriteAllText(
+                temporaryPath,
+                JsonSerializer.Serialize(Preferences, JsonDefaults.TypeInfo<DisplayPreferences>()));
+            File.Move(temporaryPath, AppPaths.SettingsFile, overwrite: true);
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(temporaryPath)) File.Delete(temporaryPath);
+            }
+            catch (IOException)
+            {
+            }
+        }
     }
 
     private static void Normalize(DisplayPreferences preferences)

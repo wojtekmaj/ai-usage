@@ -26,6 +26,10 @@ public sealed partial class MainWindow : Window
     private bool renderQueued;
     private AppLanguage? renderedLanguage;
     private string copilotGheHostInput = string.Empty;
+    private bool copilotGheHostInputInitialized;
+    private bool copilotGheSectionExpanded;
+    private bool? lastCopilotConnected;
+    private TextBox? copilotGheHostTextBox;
 
     internal MainWindow(AppEnvironment environment)
     {
@@ -217,6 +221,11 @@ public sealed partial class MainWindow : Window
         {
             return;
         }
+        var focusedGheTextBox = copilotGheHostTextBox;
+        var shouldRestoreGheFocus = focusedGheTextBox is not null
+            && focusedGheTextBox.FocusState != FocusState.Unfocused;
+        var gheSelectionStart = focusedGheTextBox?.SelectionStart ?? 0;
+        var gheSelectionLength = focusedGheTextBox?.SelectionLength ?? 0;
         updatingUi = true;
         try
         {
@@ -231,6 +240,12 @@ public sealed partial class MainWindow : Window
         finally
         {
             updatingUi = false;
+            if (shouldRestoreGheFocus && currentSection == "accounts" && copilotGheHostTextBox is { } updatedTextBox)
+            {
+                updatedTextBox.Focus(FocusState.Programmatic);
+                updatedTextBox.SelectionStart = Math.Min(gheSelectionStart, updatedTextBox.Text.Length);
+                updatedTextBox.SelectionLength = Math.Min(gheSelectionLength, updatedTextBox.Text.Length - updatedTextBox.SelectionStart);
+            }
         }
     }
 
@@ -275,6 +290,7 @@ public sealed partial class MainWindow : Window
 
     private void RenderAccounts()
     {
+        copilotGheHostTextBox = null;
         AccountCards.Children.Clear();
         foreach (var provider in Enum.GetValues<ProviderId>().OrderBy(environment.Localizer.ProviderName, StringComparer.CurrentCulture))
         {
@@ -295,19 +311,23 @@ public sealed partial class MainWindow : Window
             return Card(stack);
         }
 
-        stack.Children.Add(new TextBlock
+        if (provider != ProviderId.Copilot)
         {
-            Text = provider switch
+            stack.Children.Add(new TextBlock
             {
-                ProviderId.Codex => l.Text(snapshot?.AuthState == ProviderAuthState.SignedOut ? "codexSessionHelp" : "codexCliConnected"),
-                ProviderId.Claude => l.Text(environment.HasClaudeSession ? "claudeConnectedHelp" : "claudeCliConnected"),
-                _ => l.Text(environment.HasCopilotToken() ? "copilotConnectedHelp" : "copilotPlanHelp"),
-            },
-            TextWrapping = TextWrapping.Wrap,
-            Style = (Style)Application.Current.Resources["CaptionTextBlockStyle"],
-            Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"],
-        });
+                Text = provider switch
+                {
+                    ProviderId.Codex => l.Text(snapshot?.AuthState == ProviderAuthState.SignedOut ? "codexSessionHelp" : "codexCliConnected"),
+                    ProviderId.Claude => l.Text(environment.HasClaudeSession ? "claudeConnectedHelp" : "claudeCliConnected"),
+                    _ => string.Empty,
+                },
+                TextWrapping = TextWrapping.Wrap,
+                Style = (Style)Application.Current.Resources["CaptionTextBlockStyle"],
+                Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"],
+            });
+        }
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var buttonsAddedToStack = false;
         if (provider == ProviderId.Claude && !environment.HasClaudeSession)
         {
             var connect = new Button { Content = l.Text("reconnectClaude") };
@@ -318,92 +338,122 @@ public sealed partial class MainWindow : Window
         if (provider == ProviderId.Copilot)
         {
             var host = environment.Settings.CopilotHost;
-            var connected = environment.HasCopilotToken();
-            if (string.IsNullOrEmpty(copilotGheHostInput) && host != "github.com")
+            var tokenState = environment.HasCopilotToken();
+            var credentialUnavailable = tokenState is null || environment.CopilotCredentialUnavailable;
+            var connected = tokenState is not false || environment.CopilotCredentialUnavailable;
+            if (lastCopilotConnected is bool wasConnected && wasConnected != connected)
             {
-                copilotGheHostInput = host;
+                copilotGheSectionExpanded = false;
             }
-            stack.Children.Add(new TextBlock
+            lastCopilotConnected = connected;
+            if (!copilotGheHostInputInitialized)
             {
-                Text = l.Format("copilotActiveHostFormat", host),
-                Style = (Style)Application.Current.Resources["BodyStrongTextBlockStyle"],
-            });
-            stack.Children.Add(new TextBlock
-            {
-                Text = l.Text("copilotEnterpriseNotice"),
-                TextWrapping = TextWrapping.Wrap,
-                Style = (Style)Application.Current.Resources["CaptionTextBlockStyle"],
-                Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"],
-            });
+                if (host != "github.com")
+                {
+                    copilotGheHostInput = host;
+                }
+                copilotGheHostInputInitialized = true;
+            }
 
-            var githubButton = new Button { Content = l.Text("signInToGitHubCopilot") };
-            githubButton.Click += async (_, _) => await environment.SignInToCopilotAsync("github.com");
-            buttons.Children.Add(githubButton);
             if (connected)
             {
+                var rollbackFailed = snapshot?.ErrorDescription == l.Text("copilotAccountRollbackFailed");
+                var signOutFailed = snapshot?.ErrorDescription == l.Text("copilotSignOutFailed")
+                    || snapshot?.ErrorDescription == l.Text("copilotSignOutStateSaveFailed");
+                var status = credentialUnavailable
+                    ? l.Text("copilotCredentialUnavailable")
+                    : environment.CopilotPhase == CopilotSignInPhase.Refreshing
+                        ? l.Text("copilotRefreshingUsage")
+                        : rollbackFailed || signOutFailed
+                        ? snapshot?.ErrorDescription ?? l.Text("copilotAccountRollbackFailed")
+                        : snapshot?.FetchState == ProviderFetchState.Failed
+                            ? l.Text("copilotQuotaRefreshFailed")
+                            : l.Text("copilotDeviceFlowConnected");
+                stack.Children.Add(new TextBlock
+                {
+                    Text = status,
+                    TextWrapping = TextWrapping.Wrap,
+                    Style = (Style)Application.Current.Resources["BodyStrongTextBlockStyle"],
+                });
+                if (host != "github.com")
+                {
+                    stack.Children.Add(new TextBlock
+                    {
+                        Text = l.Format("copilotActiveHostFormat", host),
+                        TextWrapping = TextWrapping.Wrap,
+                        Style = (Style)Application.Current.Resources["CaptionTextBlockStyle"],
+                    });
+                }
                 var signOut = new Button { Content = l.Text("signOut") };
                 signOut.Click += async (_, _) => await environment.SignOutFromCopilotAsync();
                 buttons.Children.Add(signOut);
             }
-            var enterpriseHost = new TextBox
+            else
             {
-                Text = copilotGheHostInput,
-                PlaceholderText = l.Text("copilotGheHostPlaceholder"),
-                MinWidth = 300,
-            };
-            enterpriseHost.TextChanged += (_, _) => copilotGheHostInput = enterpriseHost.Text;
-            stack.Children.Add(enterpriseHost);
-            var enterpriseButton = new Button { Content = l.Text("signInToGitHubEnterprise") };
-            enterpriseButton.Click += async (_, _) => await environment.SignInToCopilotAsync(copilotGheHostInput, requireEnterprise: true);
-            buttons.Children.Add(enterpriseButton);
-            if (environment.IsSigningInCopilot)
-            {
-                githubButton.IsEnabled = false;
-                enterpriseButton.IsEnabled = false;
+                var githubButton = new Button { Content = l.Text("signInToGitHubCopilot") };
+                githubButton.Click += async (_, _) => await environment.SignInToCopilotAsync("github.com");
+                githubButton.IsEnabled = !environment.IsSigningInCopilot;
+                buttons.Children.Add(githubButton);
+                stack.Children.Add(buttons);
+                buttonsAddedToStack = true;
+
+                var enterpriseContent = new StackPanel { Spacing = 8 };
+                enterpriseContent.Children.Add(new TextBlock
+                {
+                    Text = l.Text("copilotEnterpriseNotice"),
+                    TextWrapping = TextWrapping.Wrap,
+                    Style = (Style)Application.Current.Resources["CaptionTextBlockStyle"],
+                    Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"],
+                });
+                var enterpriseHost = new TextBox
+                {
+                    Text = copilotGheHostInput,
+                    PlaceholderText = l.Text("copilotGheHostPlaceholder"),
+                    MinWidth = 300,
+                };
+                copilotGheHostTextBox = enterpriseHost;
+                enterpriseHost.TextChanged += (_, _) => copilotGheHostInput = enterpriseHost.Text;
+                enterpriseContent.Children.Add(enterpriseHost);
+                var enterpriseButton = new Button { Content = l.Text("signInToGitHubEnterprise") };
+                enterpriseButton.Click += async (_, _) => await environment.SignInToCopilotAsync(copilotGheHostInput, requireEnterprise: true);
+                enterpriseButton.IsEnabled = !environment.IsSigningInCopilot;
+                enterpriseContent.Children.Add(enterpriseButton);
+                var enterpriseExpander = new Expander
+                {
+                    Header = l.Text("copilotGheSectionTitle"),
+                    Content = enterpriseContent,
+                    IsExpanded = copilotGheSectionExpanded,
+                };
+                enterpriseExpander.Expanding += (_, _) => copilotGheSectionExpanded = true;
+                enterpriseExpander.Collapsed += (_, _) => copilotGheSectionExpanded = false;
+                AutomationProperties.SetName(enterpriseExpander, l.Text("copilotGheSectionTitle"));
+                stack.Children.Add(enterpriseExpander);
+
                 if (environment.CopilotPhase == CopilotSignInPhase.Authenticating)
                 {
                     var cancelSignIn = new Button { Content = l.Text("cancelCopilotSignIn") };
                     cancelSignIn.Click += (_, _) => environment.CancelCopilotSignIn();
-                    buttons.Children.Add(cancelSignIn);
+                    stack.Children.Add(cancelSignIn);
                 }
-            }
-
-            if (environment.CopilotSignInError is { Length: > 0 } signInError)
-            {
-                stack.Children.Add(new InfoBar
+                if (environment.CopilotSignInError is { Length: > 0 } signInError)
                 {
-                    IsOpen = true,
-                    Severity = InfoBarSeverity.Error,
-                    Title = signInError is "copilotHostInvalid" or "copilotGheHostInvalid" ? l.Text(signInError) : signInError,
-                });
-            }
-            if (snapshot?.FetchState == ProviderFetchState.Failed && !string.IsNullOrWhiteSpace(snapshot.ErrorDescription))
-            {
-                stack.Children.Add(new InfoBar
+                    stack.Children.Add(new InfoBar
+                    {
+                        IsOpen = true,
+                        Severity = InfoBarSeverity.Error,
+                        Title = signInError is "copilotHostInvalid" or "copilotGheHostInvalid" ? l.Text(signInError) : signInError,
+                    });
+                }
+                if (environment.PendingCopilotDeviceCode is { } code)
                 {
-                    IsOpen = true,
-                    Severity = InfoBarSeverity.Error,
-                    Title = snapshot.ErrorDescription,
-                });
-            }
-            if (environment.PendingCopilotDeviceCode is { } code)
-            {
-                stack.Children.Add(new InfoBar
-                {
-                    IsOpen = true,
-                    Severity = InfoBarSeverity.Informational,
-                    Title = l.Format("copilotDeviceFlowWaiting", code.UserCode),
-                    Message = code.VerificationUri,
-                });
-            }
-            else if (environment.CopilotPhase == CopilotSignInPhase.Refreshing)
-            {
-                stack.Children.Add(new InfoBar
-                {
-                    IsOpen = true,
-                    Severity = InfoBarSeverity.Informational,
-                    Title = l.Text("copilotRefreshingUsage"),
-                });
+                    stack.Children.Add(new InfoBar
+                    {
+                        IsOpen = true,
+                        Severity = InfoBarSeverity.Informational,
+                        Title = l.Format("copilotDeviceFlowWaiting", code.UserCode),
+                        Message = code.VerificationUri,
+                    });
+                }
             }
         }
         else
@@ -412,10 +462,16 @@ public sealed partial class MainWindow : Window
             reload.Click += async (_, _) => await environment.RefreshAsync();
             buttons.Children.Add(reload);
         }
-        var usage = new Button { Content = l.Text("openSettings") };
-        usage.Click += (_, _) => environment.OpenProviderSettings(provider);
-        buttons.Children.Add(usage);
-        stack.Children.Add(buttons);
+        if (provider != ProviderId.Copilot)
+        {
+            var usage = new Button { Content = l.Text("openSettings") };
+            usage.Click += (_, _) => environment.OpenProviderSettings(provider);
+            buttons.Children.Add(usage);
+        }
+        if (buttons.Children.Count > 0 && !buttonsAddedToStack)
+        {
+            stack.Children.Add(buttons);
+        }
         return Card(stack);
     }
 

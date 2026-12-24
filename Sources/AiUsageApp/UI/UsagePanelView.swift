@@ -212,8 +212,12 @@ struct UsagePanelView: View {
     }
 
     private var shouldShowAuthenticationCallout: Bool {
-        visiblePanelProviders
-            .allSatisfy { environment.currentAuthState(for: $0) == .signedOut }
+        visiblePanelProviders.allSatisfy { provider in
+            if provider == .copilot && environment.copilotCredentialAvailability() == .unavailable {
+                return false
+            }
+            return environment.currentAuthState(for: provider) == .signedOut
+        }
     }
 
     private var visiblePanelProviders: [ProviderID] {
@@ -266,7 +270,11 @@ struct UsagePanelView: View {
 
     @ViewBuilder
     private func providerIssue(provider: ProviderID, snapshot: ProviderSnapshot?) -> some View {
-        if provider == .claude, snapshot?.requiresClaudeSignIn == true || environment.isReconnectingClaude || environment.claudeSignInError != nil {
+        if provider == .copilot && environment.copilotCredentialAvailability() == .unavailable {
+            Text(environment.localizer.text(.copilotCredentialUnavailable))
+                .font(.footnote)
+                .foregroundStyle(.red)
+        } else if provider == .claude, snapshot?.requiresClaudeSignIn == true || environment.isReconnectingClaude || environment.claudeSignInError != nil {
             ClaudeConnectionView(environment: environment)
         } else if let snapshot {
             switch snapshot.fetchState {
@@ -285,6 +293,12 @@ struct UsagePanelView: View {
     }
 
     private func localizedErrorDescription(for snapshot: ProviderSnapshot) -> String {
+        if snapshot.provider == .copilot {
+            if snapshot.errorDescription == environment.localizer.text(.copilotAccountRollbackFailed) {
+                return environment.localizer.text(.copilotAccountRollbackFailed)
+            }
+            return environment.localizer.text(.copilotQuotaRefreshFailed)
+        }
         guard let errorDescription = snapshot.errorDescription else {
             return environment.localizer.text(.fetchFailed)
         }

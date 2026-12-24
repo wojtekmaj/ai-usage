@@ -41,15 +41,17 @@ struct SettingsView: View {
     @ObservedObject private var logStore: LogStore
     @ObservedObject private var updateChecker: UpdateChecker
     @State private var gheHostInput = ""
+    @State private var gheSectionExpanded = false
     @State private var statusMessage: String?
 
     private var appVersion: String { updateChecker.currentVersion }
 
     private var footerMessage: String? {
+        guard tab == .accounts else { return nil }
         if environment.copilotSignInPhase == .refreshing {
             return environment.localizer.text(.copilotRefreshingUsage)
         }
-        return environment.copilotSignInStatusMessage ?? statusMessage
+        return statusMessage ?? environment.copilotSignInStatusMessage
     }
 
     init(environment: AppEnvironment, tab: SettingsTab) {
@@ -86,6 +88,7 @@ struct SettingsView: View {
         }
         .background(Color(nsColor: .controlBackgroundColor))
         .frame(minWidth: 640, minHeight: 500)
+        .onChange(of: tab) { _, _ in statusMessage = nil }
     }
 
     private var accountsTab: some View {
@@ -126,22 +129,57 @@ struct SettingsView: View {
                 }
 
                 providerAccountGroup(provider: .copilot) {
-                    let copilotIsSignedOut = environment.currentAuthState(for: .copilot) == .signedOut
+                    let credentialAvailability = environment.copilotCredentialAvailability()
                     let activeHost = environment.settings.copilotHost
+                    let copilotSnapshot = environment.snapshot(for: .copilot)
+                    let quotaRefreshFailed = copilotSnapshot?.fetchState == .failed
+                    let rollbackFailed = copilotSnapshot?.errorDescription == environment.localizer.text(.copilotAccountRollbackFailed)
 
-                    Text(environment.localizer.formatted(.copilotActiveHostFormat, activeHost.host))
+                    if credentialAvailability == .available {
+                        Text(environment.localizer.text(
+                            environment.copilotSignInPhase == .refreshing
+                                ? .copilotRefreshingUsage
+                                : rollbackFailed
+                                    ? .copilotAccountRollbackFailed
+                                    : quotaRefreshFailed
+                                        ? .copilotQuotaRefreshFailed
+                                        : .copilotDeviceFlowConnected
+                        ))
                         .font(.footnote.weight(.medium))
-                    Text(environment.localizer.text(.copilotPatHelp))
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    Text(environment.localizer.text(.copilotEnterpriseNotice))
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    Text(environment.localizer.text(copilotIsSignedOut ? .copilotPlanHelp : .copilotConnectedHelp))
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(quotaRefreshFailed ? Color.red : Color.primary)
 
-                    HStack {
+                        if activeHost.isGitHub == false {
+                            Text(environment.localizer.formatted(.copilotActiveHostFormat, activeHost.host))
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Button(environment.localizer.text(.signOut)) {
+                            do {
+                                try environment.clearAuth(for: .copilot)
+                                statusMessage = nil
+                            } catch {
+                                statusMessage = error.localizedDescription
+                            }
+                        }
+                    } else if credentialAvailability == .unavailable {
+                        Text(environment.localizer.text(.copilotCredentialUnavailable))
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.red)
+                        if activeHost.isGitHub == false {
+                            Text(environment.localizer.formatted(.copilotActiveHostFormat, activeHost.host))
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        Button(environment.localizer.text(.signOut)) {
+                            do {
+                                try environment.clearAuth(for: .copilot)
+                                statusMessage = nil
+                            } catch {
+                                statusMessage = error.localizedDescription
+                            }
+                        }
+                    } else {
                         Button(environment.localizer.text(.signInToGitHubCopilot)) {
                             beginCopilotSignIn(to: .github)
                         }
@@ -153,33 +191,37 @@ struct SettingsView: View {
                             }
                         }
 
-                        if copilotIsSignedOut == false {
-                            Button(environment.localizer.text(.signOut)) {
-                                do {
-                                    try environment.clearAuth(for: .copilot)
-                                    statusMessage = nil
-                                } catch {
-                                    statusMessage = error.localizedDescription
-                                }
-                            }
-                        }
-                    }
+                        DisclosureGroup(isExpanded: $gheSectionExpanded) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text(environment.localizer.text(.copilotEnterpriseNotice))
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
 
-                    TextField(environment.localizer.text(.copilotGheHostPlaceholder), text: $gheHostInput)
-                        .textFieldStyle(.roundedBorder)
-                        .onAppear {
-                            if activeHost.isGitHub == false {
-                                gheHostInput = activeHost.host
+                                TextField(environment.localizer.text(.copilotGheHostPlaceholder), text: $gheHostInput)
+                                    .textFieldStyle(.roundedBorder)
+                                    .onAppear {
+                                        if activeHost.isGitHub == false {
+                                            gheHostInput = activeHost.host
+                                        }
+                                    }
+                                Button(environment.localizer.text(.signInToGitHubEnterprise)) {
+                                    guard let host = CopilotHost(input: gheHostInput), host.isGitHub == false else {
+                                        statusMessage = environment.localizer.text(.copilotGheHostInvalid)
+                                        return
+                                    }
+                                    beginCopilotSignIn(to: host)
+                                }
+                                .disabled(environment.copilotSignInPhase != .idle)
                             }
+                            .padding(.top, 6)
+                        } label: {
+                            Text(environment.localizer.text(.copilotGheSectionTitle))
+                                .font(.body.weight(.medium))
                         }
-                    Button(environment.localizer.text(.signInToGitHubEnterprise)) {
-                        guard let host = CopilotHost(input: gheHostInput), host.isGitHub == false else {
-                            statusMessage = environment.localizer.text(.copilotGheHostInvalid)
-                            return
-                        }
-                        beginCopilotSignIn(to: host)
                     }
-                    .disabled(environment.copilotSignInPhase != .idle)
+                }
+                .onChange(of: environment.copilotCredentialAvailability()) { _, _ in
+                    gheSectionExpanded = false
                 }
             }
             .padding(20)
@@ -750,6 +792,9 @@ struct SettingsView: View {
     }
 
     private func authStatusText(_ provider: ProviderID) -> String {
+        if provider == .copilot && environment.copilotCredentialAvailability() == .unavailable {
+            return environment.localizer.text(.copilotCredentialUnavailable)
+        }
         switch environment.currentAuthState(for: provider) {
         case .signedOut:
             return environment.localizer.text(.signedOut)

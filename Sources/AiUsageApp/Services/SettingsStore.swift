@@ -9,18 +9,20 @@ final class SettingsStore: ObservableObject {
         }
     }
 
-    @Published var copilotHost: CopilotHost {
-        didSet {
-            defaults.set(copilotHost.host, forKey: copilotHostKey)
-        }
-    }
+    @Published private(set) var copilotHost: CopilotHost
 
     private let defaults: UserDefaults
+    private let persistCopilotHost: @MainActor (String) throws -> Void
     private let key = "displayPreferences"
-    private let copilotHostKey = "copilotHost"
 
-    init(defaults: UserDefaults = .standard) {
+    init(
+        defaults: UserDefaults = .standard,
+        persistCopilotHost: (@MainActor (String) throws -> Void)? = nil
+    ) {
         self.defaults = defaults
+        self.persistCopilotHost = persistCopilotHost ?? { host in
+            defaults.set(host, forKey: "copilotHost")
+        }
 
         if let data = defaults.data(forKey: key),
            let decoded = try? JSONDecoder().decode(DisplayPreferences.self, from: data) {
@@ -28,11 +30,17 @@ final class SettingsStore: ObservableObject {
         } else {
             self.preferences = .default
         }
-        self.copilotHost = defaults.string(forKey: copilotHostKey).flatMap { CopilotHost(input: $0) } ?? .github
+        self.copilotHost = defaults.string(forKey: "copilotHost").flatMap { CopilotHost(input: $0) } ?? .github
     }
 
     var localizer: Localizer {
         Localizer(language: preferences.language)
+    }
+
+    func updateCopilotHost(_ host: CopilotHost) throws {
+        guard host != copilotHost else { return }
+        try persistCopilotHost(host.host)
+        copilotHost = host
     }
 
     var stalenessThreshold: TimeInterval {
